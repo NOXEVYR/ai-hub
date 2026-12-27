@@ -8,7 +8,7 @@
 
 [工作接续指南](docs/WORK_CONTINUITY.md) · [版本说明](docs/RELEASE_2.14.0.md) · [软件更新](docs/SOFTWARE_UPDATES.md)
 
-这里介绍 2.14.0 源码。公开版本、Windows x64 桌面包、源码包与 SHA-256 校验文件请查看 [GitHub Releases](https://github.com/NOXEVYR/ai-hub/releases/latest)。[2.13.11 历史版本](https://github.com/NOXEVYR/ai-hub/releases/tag/v2.13.11) · [历史验收记录](docs/PUBLICATION_2.13.11.md)。
+[Windows x64 桌面包](https://github.com/NOXEVYR/ai-hub/releases/download/v2.14.0/AI-Hub-v2.14.0-Windows-x64.zip) · [源码包](https://github.com/NOXEVYR/ai-hub/releases/download/v2.14.0/AI-Hub-v2.14.0-Source.zip) · [SHA-256](https://github.com/NOXEVYR/ai-hub/releases/download/v2.14.0/SHA256SUMS.txt) · [2.14.0 发行页](https://github.com/NOXEVYR/ai-hub/releases/tag/v2.14.0)。[2.13.11 历史版本](https://github.com/NOXEVYR/ai-hub/releases/tag/v2.13.11) · [历史验收记录](docs/PUBLICATION_2.13.11.md)。
 
 运行条件：**Windows x64、.NET Framework 4.8+、Python 3.9+、Microsoft Edge WebView2 Runtime**。桌面包不捆绑 Python、WebView2 或模型权重。缺少环境时先安装 [Python](https://www.python.org/downloads/windows/) 和 [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/)。也支持将可用 Python 解释器放到 `runtime/python.exe`。
 
