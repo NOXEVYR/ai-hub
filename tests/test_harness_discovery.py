@@ -150,6 +150,26 @@ class DiscoveryTests(unittest.TestCase):
     def candidate(self, identifier, path, source, pid=None):
         return discovery._candidate(discovery._BY_ID[identifier], path, source, pid)
 
+    def test_gemini_desktop_does_not_imply_cli_process_and_agy_is_separate(self):
+        desktop = self.file('Local/Gemini/app-1.29.3/Gemini.exe')
+        cli = self.file('Roaming/npm/gemini.cmd')
+        agy = self.file('Local/agy/bin/agy.exe')
+        ide = self.file('Local/Programs/Antigravity/Antigravity.exe')
+        rows=self.run_discovery(
+            processes=[self.candidate('gemini',desktop,'running_process',44),
+                       self.candidate('antigravity',ide,'running_process',55)],
+            registry=[] if os.name=='nt' else [self.candidate('gemini',cli,'app_paths'),
+                                               self.candidate('antigravity-cli',agy,'app_paths')])['items']
+        entries={i['id']:i for i in rows}
+        self.assertEqual(entries['gemini-desktop']['connection_mode'],'manual')
+        self.assertTrue(entries['gemini-desktop']['running'])
+        self.assertFalse(entries['gemini']['running'])
+        self.assertEqual(entries['gemini']['executable'],str(cli))
+        self.assertTrue(entries['antigravity']['running'])
+        self.assertEqual(entries['antigravity-cli']['executable'],str(agy))
+        self.assertFalse(entries['antigravity-cli']['running'])
+        self.assertFalse(entries['antigravity-cli']['registered'])
+
     def test_running_qoder_custom_location_is_discovered_without_known_disk_path(self):
         executable = self.file('unusual portable folder/Qoder.exe')
         result = self.run_discovery(processes=[self.candidate('qoder', executable, 'running_process', 123)])

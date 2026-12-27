@@ -4,9 +4,11 @@
 
 ## 获取与启动
 
-**2.13.11 已发布并核对下载**：[Windows x64 桌面包](https://github.com/NOXEVYR/ai-hub/releases/download/v2.13.11/AI-Hub-v2.13.11-Windows-x64.zip) · [源码包](https://github.com/NOXEVYR/ai-hub/releases/download/v2.13.11/AI-Hub-v2.13.11-Source.zip) · [SHA-256](https://github.com/NOXEVYR/ai-hub/releases/download/v2.13.11/SHA256SUMS.txt) · [Release](https://github.com/NOXEVYR/ai-hub/releases/tag/v2.13.11)。
+**2.14.0 · 工作接续**　按 `Ctrl + Shift + K`，从项目、文档、会话、文件、任务、记忆或能力找到线索。选择需要的记录，预览交接单，确认后手动复制。会话索引按需同步，共享范围由用户决定。
 
-本版修复派单持久去重、丢回复回查、资源认领恢复、返回草稿丢失和冷启动连接拒绝；最终 ZIP 的新工作区、分类报告、记忆审批、媒体预览与隔离升级/回滚已验证。2.13.10 原更新器已实际从官方源检查、下载并校验本版；最低更新器版本为 2.13.5，更早版本请备份数据并下载完整包。[发布验收记录](docs/PUBLICATION_2.13.11.md) · [本版说明](docs/RELEASE_2.13.11.md) · [软件更新说明](docs/SOFTWARE_UPDATES.md)。旧 [2.13.10](https://github.com/NOXEVYR/ai-hub/releases/tag/v2.13.10) 保留作历史版本。
+[工作接续指南](docs/WORK_CONTINUITY.md) · [版本说明](docs/RELEASE_2.14.0.md) · [软件更新](docs/SOFTWARE_UPDATES.md)
+
+这里介绍 2.14.0 源码。公开版本、Windows x64 桌面包、源码包与 SHA-256 校验文件请查看 [GitHub Releases](https://github.com/NOXEVYR/ai-hub/releases/latest)。[2.13.11 历史版本](https://github.com/NOXEVYR/ai-hub/releases/tag/v2.13.11) · [历史验收记录](docs/PUBLICATION_2.13.11.md)。
 
 运行条件：**Windows x64、.NET Framework 4.8+、Python 3.9+、Microsoft Edge WebView2 Runtime**。桌面包不捆绑 Python、WebView2 或模型权重。缺少环境时先安装 [Python](https://www.python.org/downloads/windows/) 和 [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/)。也支持将可用 Python 解释器放到 `runtime/python.exe`。
 
@@ -33,10 +35,12 @@
 
 ## 常用功能
 
-源码版可从「跨工具项目 → 按工具找对话」查看本机会话，按文件路径反查来源，或选择「继续这个项目」查看任务交接。支持 Codex、Antigravity、DSH、ZCode、Claude Code 和其他工具导出的通用清单。[会话追溯与跨工具接手](docs/MCP_2.7.md#从项目或文件继续工作)
+可从「跨工具项目 → 按工具找对话」查看本机会话，按文件路径反查来源，或选择「继续这个项目」查看任务交接。支持 Codex、Antigravity、DSH、ZCode、Claude Code 和其他工具导出的通用清单。[会话追溯与跨工具接手](docs/MCP_2.7.md#从项目或文件继续工作)
 
 | 功能 | 使用方式 |
 | --- | --- |
+| 工作接续 | [七类检索与交接单](docs/WORK_CONTINUITY.md)，查看本机连接和分享范围 |
+| 模型治理 | [只读诊断](docs/MODEL_GOVERNANCE_V1.md)，可取消模型更新检查并保留已完成结果 |
 | 系统托盘 | 关闭窗口后后台托管；双击图标或右键打开；右键“退出曜核”优雅停止对应后台，忙碌时提示稍后重试 |
 | 工作端接入中心 | 内置模板、发现候选、手动登记与启停；按工作环境保存，独立显示入口、登记、心跳与成功协议调用证据 |
 | 项目与报告 | 按项目、工具、类别、收录状态检索；查看覆盖范围、阅读文本、打开文件夹、修正分类；原文件保持原位 |
@@ -92,7 +96,7 @@ Ctrl+K 聚焦全局模型搜索。返回记录保留在当前页面会话内，�
 
 ## 数据与更新
 
-本地服务仅监听 `127.0.0.1`，默认端口 8765。关闭桌面窗口会隐藏到系统托盘，保留页面状态、后台服务和正在运行的任务。双击金色眼形图标或右键“打开曜核”恢复窗口；右键“退出曜核”关闭桌面与对应后台。后台正在扫描或处理文件时会拒绝退出并提示稍后重试。网络来源识别和版本检查由用户手动触发；不会自动下载或替换模型。
+本地服务仅监听 `127.0.0.1`，首次启动未指定端口时，由系统分配可用端口，保存到 `data/config.json` 的 `server.port`，后续复用。已有端口设置保持不变。若指定端口已占用，请修改本目录端口后重试，无需关闭其他程序。MCP 建议使用 `--install-root` 读取对应安装的端口。关闭桌面窗口会隐藏到系统托盘，保留页面状态、后台服务和正在运行的任务。双击金色眼形图标或右键“打开曜核”恢复窗口；右键“退出曜核”关闭桌面与对应后台。后台正在扫描或处理文件时会拒绝退出并提示稍后重试。网络来源识别和版本检查由用户手动触发；不会自动下载或替换模型。
 
 `data/` 包含索引、配置、评分、备注、来源登记、分类和桌面浏览器配置。升级时保留整个 `data/`，然后替换程序文件；任务运行时请先等任务完成。运行中的 SQLite 请使用 backup API 备份，不能忽略 WAL 只复制数据库文件。
 

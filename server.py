@@ -2,7 +2,7 @@
 """AI Hub —— AI 资产管理终端（零依赖，Python 3.9+）
 
 用法:
-  python server.py serve [--port 8765] [--open]   启动本地服务（默认，自动初始化扫描）
+  python server.py serve [--port PORT] [--open]   启动本地服务（默认，自动初始化扫描）
   python server.py scan                            终端内执行一次完整扫描
   python server.py check-updates [--limit 50]      终端内执行更新检查
   python server.py stats                           打印概览
@@ -76,7 +76,7 @@ CFG = {}
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "AIHub/2.13.11"
+    server_version = "AIHub/2.14.0"
 
     def log_message(self, fmt, *args):
         # BaseHTTPRequestHandler's default message includes the entire request URL.
@@ -371,6 +371,13 @@ class ServiceHTTPServer(ThreadingHTTPServer):
     # default listen backlog can reject assets before handlers are scheduled,
     # leaving an otherwise healthy local service with an unusable blank page.
     request_queue_size = 64
+    # Windows SO_REUSEADDR can bind over an unrelated listener.
+    allow_reuse_address = os.name != 'nt'
+
+    def server_bind(self):
+        if os.name == 'nt':
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def handle_error(self, request, client_address):
         log_runtime_exception()
@@ -402,14 +409,14 @@ def remove_own_pid(control):
 
 def cmd_serve(args):
     global DB_OBJ, CFG
+    port = args.port if args.port is not None else cfgmod.startup_port(allow_ephemeral=True)
     CFG = cfgmod.load_config()
-    if args.port:
-        CFG["server"]["port"] = args.port
+    CFG["server"]["port"] = port
     DB_OBJ = DB()
     api.APP_DB, api.APP_CFG = DB_OBJ, CFG
-    port = CFG.get("server", {}).get("port", 8765)
     httpd = ServiceHTTPServer(("127.0.0.1", port), Handler)
     port = httpd.server_address[1]
+    CFG["server"]["port"] = port
     url = f"http://127.0.0.1:{port}"
     control = service_control.ServiceControl(cfgmod.APP_DIR, cfgmod.DATA_DIR, port)
     # Persistent collaboration records survive shutdown. Only admitted local

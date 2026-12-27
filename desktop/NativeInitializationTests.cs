@@ -129,6 +129,11 @@ internal static class NativeInitializationTests
                             header.Append((char)value);
                         }
                         string request = header.ToString();
+                        // Chromium can preconnect and close the idle socket without an HTTP request.
+                        // Do not write an unsolicited response to it or count it as a navigation.
+                        if (request.Length == 0) continue;
+                        if (!request.EndsWith("\r\n\r\n", StringComparison.Ordinal))
+                            throw new InvalidDataException("fixture request header truncated");
                         byte[] payload = new byte[0];
                         foreach (string line in request.Split(new[] { "\r\n" }, StringSplitOptions.None))
                             if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))

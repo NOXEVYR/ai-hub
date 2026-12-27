@@ -301,7 +301,9 @@ def _page(con, table, where, args, order, page, page_size):
 def _projects_page(con, params, page, page_size):
     kind = params.get('entry_kind', 'all' if params.get('project_id') else 'project')
     where, args = [], []
-    if kind != 'all':
+    if kind == 'resumable':
+        where.append("(p.kind='project' OR EXISTS (SELECT 1 FROM tasks t WHERE t.project_id=p.id))")
+    elif kind != 'all':
         where.append('p.kind=?')
         args.append(kind)
     if params.get('project_id'):

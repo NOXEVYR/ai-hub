@@ -5,6 +5,7 @@ import copy
 import json
 import time
 import traceback
+import uuid
 
 from . import config as cfgmod, service_control
 from . import images, scan, updater
@@ -15,18 +16,51 @@ _lock = threading.Lock()
 
 def _new_job(name):
     return {"name": name, "status": "running", "progress": "", "started": time.time(),
-            "finished": None, "error": None}
+            "finished": None, "error": None, 'job_id': uuid.uuid4().hex,
+            'cancellable': False, 'cancel_requested': False, 'stop_reason': None}
+
+
+def _public_job(job):
+    return copy.deepcopy({key: value for key, value in job.items() if not key.startswith('_')})
 
 
 def get_jobs():
     with _lock:
-        return sorted(_jobs.values(), key=lambda j: j["started"], reverse=True)
+        return sorted((_public_job(job) for job in _jobs.values()),
+                      key=lambda j: j["started"], reverse=True)
 
 
 def running(name):
     with _lock:
         j = _jobs.get(name)
         return j and j["status"] == "running"
+
+
+def request_cancel(name, job_id):
+    """Signal only the exact, cancellable job; never release its activity lease.
+
+    Do not hold the jobs lock while waiting for an already-admitted SQLite write.
+    Keeping the selected control object prevents stale requests cancelling a
+    replacement job even if this worker completes while cancel() is waiting.
+    """
+    with _lock:
+        job = _jobs.get(name)
+        result = lambda reason: {'accepted': False, 'reason': reason,
+                                 'job': _public_job(job) if job else None}
+        if not job or job.get('job_id') != job_id:
+            return result('job_changed')
+        if job['status'] != 'running':
+            return result('not_running')
+        control = job.get('_control')
+        if name != 'check-updates' or control is None or not job['cancellable']:
+            return result('not_cancellable')
+    changed = control.cancel()
+    with _lock:
+        if job['status'] != 'running':
+            return result('not_running')
+        job['cancel_requested'] = True
+        return {'accepted': True, 'reason': 'requested' if changed else 'already_requested',
+                'job': _public_job(job)}
 
 
 def start(name, target, *args):
@@ -39,26 +73,47 @@ def start(name, target, *args):
             gate.leave()
             return None
         job = _new_job(name)
+        control = getattr(target, '_job_control', None)
+        if name == 'check-updates' and isinstance(control, updater.CheckControl):
+            job['_control'] = control
+            job['cancellable'] = True
         _jobs[name] = job
 
     def run():
+        status, error, reason = 'error', '后台线程未完成。', None
         try:
             target(*args)
-            job["status"] = "done"
+            status, error, reason = 'done', None, None
+        except updater.CheckStopped as e:
+            status = {'cancelled': 'cancelled', 'deadline': 'timed_out',
+                      'network_failures': 'stopped'}[e.reason]
+            error, reason = None, e.reason
+            with _lock:
+                job['progress'] = str(e)
         except Exception as e:
-            job["status"] = "error"
-            job["error"] = f"{e}\n{traceback.format_exc(limit=3)}"
+            status, error, reason = 'error', f"{e}\n{traceback.format_exc(limit=3)}", None
         finally:
-            job["finished"] = time.time()
+            with _lock:
+                job['status'] = status
+                job['error'] = error
+                job['stop_reason'] = reason
+                job['finished'] = time.time()
+                if control is not None and control.event.is_set():
+                    job['cancel_requested'] = True
+                job['cancellable'] = False
+                job.pop('_control', None)
             gate.leave()
 
     t = threading.Thread(target=run, daemon=True, name=name)
     try:
         t.start()
     except Exception:
-        job['status'] = 'error'
-        job['error'] = '后台线程未能启动。'
-        job['finished'] = time.time()
+        with _lock:
+            job['status'] = 'error'
+            job['error'] = '后台线程未能启动。'
+            job['finished'] = time.time()
+            job['cancellable'] = False
+            job.pop('_control', None)
         gate.leave()
         raise
     return job
@@ -98,8 +153,10 @@ def run_update_check(db, cfg, scope="all", limit=0):
     """批量更新检查。scope: all | unchecked | pending"""
     snapshot = copy.deepcopy(cfg)
     selected_scope = scan.source_scope(snapshot)
+    control = updater.CheckControl()
 
     def ensure_current():
+        control.checkpoint()
         keys = ('ai_root', 'workspace_managed', 'scan_roots', 'aliases', 'scan_exclude_paths', 'ignore_dirs')
         if any(cfg.get(key) != snapshot.get(key) for key in keys) or scan.source_scope(cfg) != selected_scope:
             raise ValueError('工作环境或模型来源已改变，停止旧范围的更新检查。')
@@ -111,6 +168,8 @@ def run_update_check(db, cfg, scope="all", limit=0):
                 yield row
 
     class ScopedDB:
+        update_check_control = control
+
         def __getattr__(self, name):
             return getattr(db, name)
 
@@ -118,7 +177,7 @@ def run_update_check(db, cfg, scope="all", limit=0):
             from . import organization
             with organization.LOCK:
                 ensure_current()
-                return db.upsert_model(row)
+                return control.write(db.upsert_model, row)
 
     def target():
         ensure_current()
@@ -142,10 +201,13 @@ def run_update_check(db, cfg, scope="all", limit=0):
         if not rows:
             progress("check-updates", "没有需要检查的模型")
             return
-        ck = updater.Checker(ScopedDB(), snapshot, progress_cb=cb)
+        ck = updater.Checker(ScopedDB(), snapshot, progress_cb=cb, control=control)
         summary = ck.check_many(rows)
-        ensure_current()
-        db.set_meta("update_check_at", time.strftime("%Y-%m-%d %H:%M:%S"))
+        from . import organization
+        with organization.LOCK:
+            ensure_current()
+            control.write(db.set_meta, "update_check_at", time.strftime("%Y-%m-%d %H:%M:%S"))
         progress("check-updates", f"完成：{json.dumps(summary, ensure_ascii=False)}")
 
-    start("check-updates", target)
+    target._job_control = control
+    return start("check-updates", target)

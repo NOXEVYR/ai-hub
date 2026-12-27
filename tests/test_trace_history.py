@@ -84,6 +84,31 @@ class TraceHistoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             trace.apply_recycle(self.cfg,preview['token'])
 
+    def test_archived_antigravity_is_labelled_without_reading_or_importing_archive(self):
+        from aihub.trace_adapter_antigravity import Antigravity
+        home = self.base/'mock-home'
+        root = home/'.gemini'/'antigravity'
+        archive = root/'conversations_archive'/'2026'
+        archive.mkdir(parents=True)
+        sid = '00000000-0000-4000-8000-000000000004'
+        other = '00000000-0000-4000-8000-000000000005'
+        for ident in (sid,other):
+            (archive/(ident+'.db')).write_bytes(b'not a readable sqlite database')
+        with trace._db(self.cfg) as con:
+            key,rev,_ = trace._save_meta(con,'antigravity',dict(id=sid,title='old',updated_at=1),'before')
+            trace._save_detail(con,key,rev,dict(messages=[dict(role='user',text='old excerpt')]))
+        trace.share(self.cfg,key,rev,True)
+        job={'seen':0,'indexed':0,'errors':0,'stop':threading.Event()}
+        with patch.object(trace,'adapters',return_value={'antigravity':Antigravity(home)}):
+            trace._sync(self.cfg,['antigravity'],job)
+        self.assertEqual(job['errors'],0)
+        self.assertEqual(trace.search(self.cfg,{})['total'],1)
+        self.assertEqual(trace.search(self.cfg,{},shared_only=True)['total'],0)
+        detail=trace.detail(self.cfg,key)
+        self.assertEqual(detail['state'],'archived')
+        self.assertFalse(detail['ready'])
+        self.assertEqual(detail['messages'],[])
+
     def test_incomplete_export_retains_identity_and_revokes_shared_excerpt(self):
         file=self.export('one',self.root/'x.mov')
         self.sync()

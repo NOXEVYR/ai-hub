@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
 """下载来源解析与更新检查：modelspec / sidecar / 手动登记 / Civitai & HuggingFace API。"""
 import difflib
+import http.client
 import json
+import math
 import os
 import re
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -16,13 +20,88 @@ CIVITAI_MODEL_RE = re.compile(r"civitai\.com/models/(\d+)", re.I)
 CIVITAI_VER_RE = re.compile(r"modelVersionId=(\d+)|model[-.]version/(\d+)", re.I)
 HF_RE = re.compile(r"huggingface\.co/([\w.\-]+/[\w.\-]+)", re.I)
 
+CHECK_BUDGET_SECONDS = 600.0
+REQUEST_TIMEOUT_SECONDS = 20.0
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_CONSECUTIVE_REQUEST_FAILURES = 5
+
+
+class CheckStopped(RuntimeError):
+    """Cooperative control flow: never convert this into a model check error."""
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__({
+            'cancelled': '已取消更新检查；已完成的模型结果保留。',
+            'deadline': '检查总时限已到；已完成的模型结果保留。',
+            'network_failures': '连续请求失败，已停止本轮检查；已完成的模型结果保留。',
+        }[reason])
+
+
+class UpdateRequestError(RuntimeError):
+    """Public error text deliberately excludes URLs, proxy details and tokens."""
+
+
+class CheckControl:
+    """A cooperative deadline and a linearized cancellation/write boundary.
+
+    No thread is abandoned or injected. A write already holding this lock is
+    allowed to finish; after cancel() returns, no later write can begin. Native
+    DNS/open/header calls must return before a checkpoint can observe cancellation.
+    """
+    def __init__(self, budget_seconds=CHECK_BUDGET_SECONDS, clock=None):
+        self.clock = clock or time.monotonic
+        self.deadline = self.clock() + max(0.0, float(budget_seconds))
+        self.event = threading.Event()
+        self.write_lock = threading.RLock()
+
+    def checkpoint(self):
+        if self.event.is_set():
+            raise CheckStopped('cancelled')
+        if self.clock() >= self.deadline:
+            raise CheckStopped('deadline')
+
+    def cancel(self):
+        with self.write_lock:
+            already = self.event.is_set()
+            self.event.set()
+            return not already
+
+    def remaining(self):
+        self.checkpoint()
+        return max(0.001, self.deadline - self.clock())
+
+    def write(self, callback, *args, **kwargs):
+        with self.write_lock:
+            self.checkpoint()
+            return callback(*args, **kwargs)
+
+    def wait(self, seconds):
+        self.checkpoint()
+        self.event.wait(min(max(0.0, seconds), self.remaining()))
+        self.checkpoint()
+
 
 class Checker:
-    def __init__(self, db, cfg, progress_cb=None):
+    def __init__(self, db, cfg, progress_cb=None, control=None):
         self.db = db
         self.cfg = cfg
         self.net = cfg.get("network", {})
         self.progress_cb = progress_cb
+        self.control = control
+        self.consecutive_request_failures = 0
+
+    def _checkpoint(self):
+        if self.control is not None:
+            self.control.checkpoint()
+
+    def _write(self, row):
+        # ScopedDB owns organization.LOCK -> cancellation lock ordering.
+        if (self.control is not None and
+                getattr(self.db, 'update_check_control', None) is self.control):
+            return self.db.upsert_model(row)
+        if self.control is not None:
+            return self.control.write(self.db.upsert_model, row)
+        return self.db.upsert_model(row)
 
     # ---------- 网络基础 ----------
     def _opener(self):
@@ -33,6 +112,7 @@ class Checker:
         return urllib.request.build_opener(*handlers)
 
     def _get_json(self, url: str, headers=None, timeout=20):
+        self._checkpoint()
         req = urllib.request.Request(url, headers={
             "User-Agent": "AIHub/1.0 (local asset manager)",
             **(headers or {}),
@@ -40,12 +120,52 @@ class Checker:
         token = self.net.get("civitai_token")
         if token and "civitai" in url:
             req.add_header("Authorization", f"Bearer {token}")
-        with self._opener().open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
+        request_timeout = min(float(timeout), REQUEST_TIMEOUT_SECONDS)
+        if self.control is not None:
+            request_timeout = min(request_timeout, self.control.remaining())
+        clock = self.control.clock if self.control is not None else time.monotonic
+        request_deadline = clock() + request_timeout
+
+        def request_checkpoint():
+            self._checkpoint()
+            if clock() >= request_deadline:
+                raise UpdateRequestError('单次请求超过时限。')
+
+        try:
+            with self._opener().open(req, timeout=request_timeout) as resp:
+                request_checkpoint()
+                body = bytearray()
+                read_chunk = getattr(resp, 'read1', resp.read)
+                while True:
+                    request_checkpoint()
+                    chunk = read_chunk(min(65536, MAX_RESPONSE_BYTES + 1 - len(body)))
+                    request_checkpoint()
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+                    if len(body) > MAX_RESPONSE_BYTES:
+                        raise UpdateRequestError('远端响应过大，已停止读取。')
+                result = json.loads(body.decode('utf-8', 'replace'))
+                if not isinstance(result, dict):
+                    raise UpdateRequestError('远端响应格式不正确。')
+                self._checkpoint()
+        except CheckStopped:
+            raise
+        except (urllib.error.URLError, OSError, http.client.HTTPException,
+                json.JSONDecodeError, UpdateRequestError) as error:
+            self._checkpoint()
+            self.consecutive_request_failures += 1
+            if (self.control is not None and self.consecutive_request_failures >=
+                    MAX_CONSECUTIVE_REQUEST_FAILURES):
+                raise CheckStopped('network_failures') from None
+            raise UpdateRequestError('远端请求失败或响应无效，请稍后重试。') from None
+        self.consecutive_request_failures = 0
+        return result
 
     # ---------- 来源解析 ----------
     def resolve_source(self, model: dict, allow_search=True) -> dict:
         """多策略解析下载来源。返回 {url, type, confidence, note}"""
+        self._checkpoint()
         path, hdr = model["path"], jload(model.get("header_meta"), {})
         # 1. safetensors modelspec
         for k in ("modelspec.url", "modelspec.timestep_url"):
@@ -55,6 +175,7 @@ class Checker:
                 return {"url": str(v), "type": t, "confidence": "header", "note": "模型内嵌 modelspec 元数据"}
         # 2. sidecar 文件
         for cand in _sidecar_paths(path):
+            self._checkpoint()
             urls = _urls_in_file(cand)
             if urls:
                 t = "civitai" if "civitai" in urls[0] else ("huggingface" if "huggingface" in urls[0] else "web")
@@ -81,8 +202,8 @@ class Checker:
             url = f"{base}/api/v1/models?query={urllib.parse.quote(query)}&limit=5" + \
                   ("&token=" + self.net["civitai_token"] if self.net.get("civitai_token") else "")
             data = self._get_json(url)
-        except Exception:
-            return None
+        except (CheckStopped, UpdateRequestError):
+            raise
         best, best_ratio = None, 0.0
         for item in data.get("items", []):
             ratio = difflib.SequenceMatcher(None, query.lower(),
@@ -96,13 +217,20 @@ class Checker:
     # ---------- 更新检查 ----------
     def check_one(self, model: dict, resolve_if_missing=True) -> dict:
         """检查单个模型。返回 {state, message}。state: ok/available/maybe/error/unknown"""
+        self._checkpoint()
         url = model.get("source_url")
         if not url:
-            src = self.resolve_source(model)
+            try:
+                src = self.resolve_source(model)
+            except CheckStopped:
+                raise
+            except UpdateRequestError as error:
+                self._save_state(model, 'error', str(error))
+                return {'state': 'error', 'message': str(error)}
             if src["url"]:
                 model["source_url"], model["source_type"], model["source_conf"] = \
                     src["url"], src["type"], src["confidence"]
-                self.db.upsert_model({"path": model["path"], "source_url": src["url"],
+                self._write({"path": model["path"], "source_url": src["url"],
                                       "source_type": src["type"], "source_conf": src["confidence"]})
                 url = src["url"]
             else:
@@ -125,6 +253,8 @@ class Checker:
         vm = CIVITAI_VER_RE.search(url)
         try:
             data = self._get_json(f"{base}/api/v1/models/{mid}")
+        except CheckStopped:
+            raise
         except Exception as e:
             msg = f"Civitai 请求失败：{e}"
             self._save_state(model, "error", msg)
@@ -159,7 +289,7 @@ class Checker:
             else:
                 state = "ok"
                 msg = "本地较新或一致（未绑定精确版本）"
-        self.db.upsert_model({
+        self._write({
             "path": model["path"],
             "civitai_model_id": mid,
             "civitai_version_id": known_id,
@@ -183,6 +313,8 @@ class Checker:
         base = self.net.get("hf_base") or "https://huggingface.co"
         try:
             data = self._get_json(f"{base}/api/models/{repo}")
+        except CheckStopped:
+            raise
         except Exception as e:
             msg = f"HuggingFace 请求失败：{e}"
             self._save_state(model, "error", msg)
@@ -199,7 +331,7 @@ class Checker:
         else:
             state = "ok"
             msg = "本地与仓库一致或本地较新"
-        self.db.upsert_model({
+        self._write({
             "path": model["path"],
             "latest_version_date": last_mod,
             "update_state": state,
@@ -209,7 +341,7 @@ class Checker:
         return {"state": state, "message": msg}
 
     def _save_state(self, model: dict, state: str, msg: str):
-        self.db.upsert_model({
+        self._write({
             "path": model["path"], "update_state": state,
             "last_checked": time.strftime("%Y-%m-%d %H:%M:%S"),
             "check_error": msg if state in ("error", "unknown") else None,
@@ -217,12 +349,18 @@ class Checker:
 
     # ---------- 批量 ----------
     def check_many(self, rows, progress_every=1):
+        # CLI batch checks receive the same budget and request-failure guard.
+        if self.control is None:
+            self.control = CheckControl()
         total = len(rows)
         done = 0
         summary = {"ok": 0, "available": 0, "maybe": 0, "error": 0, "unknown": 0}
         for r in rows:
+            self._checkpoint()
             try:
                 res = self.check_one(dict(r))
+            except CheckStopped:
+                raise
             except Exception as e:
                 res = {"state": "error", "message": str(e)}
             summary[res["state"]] = summary.get(res["state"], 0) + 1
@@ -230,8 +368,13 @@ class Checker:
             if done % progress_every == 0 and self.progress_cb:
                 self.progress_cb(f"更新检查 {done}/{total}："
                                  f"最新 {summary['ok']} · 可更新 {summary['available'] + summary['maybe']} · "
-                                 f"失败 {summary['error'] + summary['unknown']}")
-            time.sleep(float(self.net.get("request_interval") or 1.0))
+                                 f"请求或检查失败 {summary['error']} · 无法判断 {summary['unknown']}")
+            if done < total:
+                interval = float(self.net.get('request_interval') or 1.0)
+                if not math.isfinite(interval) or interval < 0:
+                    raise ValueError('请求间隔必须是有限的非负秒数。')
+                self.control.wait(interval)
+        self._checkpoint()
         return summary
 
 

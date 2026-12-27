@@ -156,6 +156,25 @@ class NativeTraceTests(unittest.TestCase):
                                            'evidence': 'antigravity_session_artifact_directory'}])
         self.assertFalse(row['cwd'])
 
+    def test_antigravity_cli_transcript_wins_over_duplicate_summary_and_rechecks_revision(self):
+        sid = '00000000-0000-4000-8000-000000000003'
+        db = self.db(self.home / '.gemini/antigravity/conversation_summaries.db',
+                     'CREATE TABLE conversation_summaries(conversation_id,title,last_modified_time)')
+        db.execute('INSERT INTO conversation_summaries VALUES(?,?,?)',(sid,'桌面摘要',1700000000))
+        db.commit()
+        path = self.home / '.gemini/antigravity-cli/brain' / sid / '.system_generated/logs/transcript.jsonl'
+        self.jsonl(path,[{'type':'USER_INPUT','source':'USER_EXPLICIT','content':'visible'},
+                         {'type':'PLANNER_RESPONSE','source':'MODEL','content':'answer','thinking':'hidden'}])
+        adapter = self.adapters['antigravity']
+        rows=list(adapter.sessions())
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]['transcript_state'],'native')
+        self.assertEqual(rows[0]['title'],'桌面摘要')
+        self.assertEqual(adapter.find(sid),rows[0])
+        self.assertEqual([m['text'] for m in adapter.read_record(rows[0])['messages']],['visible','answer'])
+        self.jsonl(path,[{'type':'USER_INPUT','source':'USER_EXPLICIT','content':'other'}])
+        self.assertEqual(adapter.read_record(rows[0])['transcript_state'],'unavailable')
+
     def test_antigravity_search_index_fallback_orders_multibyte_steps(self):
         sid = 'session-fts'
         db = self.db(self.home / '.gemini/antigravity/conversation_summaries.db', '''

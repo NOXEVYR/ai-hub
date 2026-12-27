@@ -139,6 +139,21 @@ class InstallationEndpointTests(unittest.TestCase):
         self.assertEqual(self.first.posts, [])
         self.assertEqual(resolve_endpoint(self.root), self.first.server_port)
 
+    def test_one_shot_search_requires_installation_and_uses_utf8_stdin(self):
+        script = Path(__file__).resolve().parents[1] / 'tools/aihub_mcp.py'
+        command = [sys.executable,'-B',str(script),'--tool','codex','--client-id','fixture','--action','work_search']
+        def invoke(*args):
+            return subprocess.run(command+list(args),input=json.dumps({'query':'月台'},ensure_ascii=False).encode('utf-8-sig'),
+                                  capture_output=True,timeout=15)
+        self.assertNotEqual(invoke('--port',str(self.first.server_port)).returncode,0)
+        self.assertEqual(self.first.posts,[])
+        result=invoke('--install-root',str(self.root))
+        self.assertEqual(result.returncode,0)
+        self.assertEqual(self.first.posts[-1][0],'/api/collaboration/mcp/work_search')
+        self.assertEqual(self.first.posts[-1][1]['query'],'月台')
+        self.assertEqual(json.loads(result.stdout)['items'],[])
+        self.assertNotIn(b'SYNTHETIC_NEVER_TRANSMIT',result.stdout+result.stderr)
+
     def test_actual_stdio_cli_uses_selected_installation(self):
         script = Path(__file__).resolve().parents[1] / 'tools/aihub_mcp.py'
         messages = [

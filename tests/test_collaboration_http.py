@@ -134,8 +134,15 @@ class CollaborationHTTP(unittest.TestCase):
         self.assertEqual(init['protocolVersion'], '2025-11-25')
         rpc('notifications/initialized', {}, True)
         tools = rpc('tools/list', {})['tools']
+        search_schema = next(t for t in tools if t['name']=='aihub_work_search')
+        self.assertTrue(search_schema['annotations']['readOnlyHint'])
+        self.assertEqual(search_schema['inputSchema']['required'],['query'])
         self.assertNotIn('aihub_retention_run', [t['name'] for t in tools])
         task = tool('task_create', {'project': '中文协作', 'title': '报告与交接验收'})
+        hit = tool('work_search', {'group':'tasks', 'query':'交接验收'})
+        self.assertEqual(hit['access'],'shared')
+        self.assertEqual(hit['groups']['tasks']['items'][0]['id'],task['id'])
+        self.assertNotIn('description',hit['groups']['tasks']['items'][0])
         claim = tool('task_claim', {'task_id': task['id']})
         owner = {'task_id': task['id'], 'lease_token': claim['lease_token']}
         report = tool('artifact_write', {**owner, 'kind': 'report', 'category': 'report', 'title': '正式验收', 'filename': '验收.md', 'content': '# 中文报告\n可追溯结论。'})

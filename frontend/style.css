@@ -63,6 +63,9 @@ body {
   background: rgba(217,165,58,.08); border: 1px solid rgba(217,165,58,.3);
   padding: 5px 12px; border-radius: 20px; max-width: 46vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+#jobbar-text { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+#jobbar-cancel { flex-shrink:0; }
+#jobbar-cancel[hidden] { display:none; }
 .spin { display: inline-block; animation: rot 1.2s linear infinite; }
 @keyframes rot { to { transform: rotate(360deg); } }
 

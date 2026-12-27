@@ -12,7 +12,8 @@ CAPABILITY_ACTIONS = {'capability_publish', 'capability_list', 'capability_recom
 MCP_ACTIONS = {'client_heartbeat', 'task_create', 'task_list', 'task_claim', 'task_finish',
                'task_handoff', 'artifact_write', 'artifact_register', 'artifact_list', 'report_submit',
                'memory_propose', 'memory_search', 'retention_preview', 'source_list', 'submission_schema', 'submission_receipt',
-               'project_resume', 'document_search', 'document_read','trace_search','trace_read'} | CAPABILITY_ACTIONS | resources.ACTIONS | context_bootstrap.ACTIONS
+               'project_resume', 'document_search', 'document_read','trace_search','trace_read',
+               'work_search'} | CAPABILITY_ACTIONS | resources.ACTIONS | context_bootstrap.ACTIONS
 
 
 def integration_config(cfg, tool='codex', client_id=None):
@@ -99,7 +100,10 @@ def _execute(cfg, action, body, actor='ui'):
         if not tool or not tool['enabled'] or tool['connection_mode'] != 'mcp_stdio':
             raise PermissionError('工作端未登记、已停用或仅启用手动交接。')
         evidence_key = tool['evidence_key']
-    if action in {'trace_search','trace_read'}:
+    if action == 'work_search':
+        from . import continuity
+        result = continuity.search(cfg, {k:v for k,v in body.items() if k!='client_id'}, shared_only=True)
+    elif action in {'trace_search','trace_read'}:
         from . import trace_history
         query = {k:v for k,v in body.items() if k!='client_id'}
         if action == 'trace_read' and set(query) != {'key'}:

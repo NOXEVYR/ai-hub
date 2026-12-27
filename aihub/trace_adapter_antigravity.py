@@ -24,7 +24,32 @@ class Antigravity(Adapter):
     format = 'Antigravity transcript.jsonl / conversation_summaries.db / brain'
 
     def locations(self):
-        return [self.home / '.gemini' / n for n in ('antigravity', 'antigravity-ide')]
+        return [self.home / '.gemini' / n for n in ('antigravity', 'antigravity-ide', 'antigravity-cli')]
+
+    def archived_ids(self, missing):
+        """Recognise only previously indexed sessions, by name. Never open archived DBs."""
+        wanted = {ident.casefold():ident for ident in missing if IDS.fullmatch(ident)}
+        found = set()
+        remaining = 8192
+        for root in self.locations():
+            archive = root / 'conversations_archive'
+            if not wanted or not _safe(archive, self.home, directory=True):
+                continue
+            folders = [archive]
+            for folder in folders:
+                try:
+                    for entry in folder.iterdir():
+                        remaining -= 1
+                        if remaining<0 or not wanted:
+                            return found
+                        if folder==archive and len(folders)<128 and _safe(entry,archive,directory=True):
+                            folders.append(entry)
+                        elif (entry.suffix.lower()=='.db' and entry.stem.casefold() in wanted
+                              and _safe(entry,archive)):
+                            found.add(wanted.pop(entry.stem.casefold()))
+                except OSError:
+                    continue
+        return found
 
     @staticmethod
     def _transcript(root, sid):
@@ -36,7 +61,8 @@ class Antigravity(Adapter):
         return None
 
     def _rows(self, ident=None):
-        seen = set()
+        best = {}
+        rank = {'metadata_only':0,'indexed_excerpts':1,'native':2}
         for root in self.locations():
             if not _safe(root, self.home, directory=True):
                 continue
@@ -57,17 +83,28 @@ class Antigravity(Adapter):
                 if IDS.fullmatch(folder.name) and _safe(folder, root, directory=True):
                     meta.setdefault(folder.name, ('', '', folder.stat().st_mtime))
             for sid, (title, cwd, updated) in meta.items():
-                if sid in seen:
-                    continue
-                seen.add(sid)
                 transcript = self._transcript(root, sid)
                 folder = brain / sid
                 src = transcript or (db if _safe(db, root) else folder)
                 folder_stamp = folder.stat().st_mtime_ns if _safe(folder, root, directory=True) else 0
                 stat = transcript.stat() if transcript else None
                 state = 'native' if transcript else 'indexed_excerpts' if src == db else 'metadata_only'
-                yield _row(sid, title, cwd, updated, src, state,
-                           f'{updated}:{folder_stamp}:{stat.st_mtime_ns if stat else 0}:{stat.st_size if stat else 0}')
+                version = f'{updated}:{folder_stamp}:{stat.st_mtime_ns if stat else 0}:{stat.st_size if stat else 0}'
+                if root.name=='antigravity-cli':
+                    version = 'cli:' + version
+                candidate = _row(sid, title, cwd, updated, src, state, version)
+                previous = best.get(sid)
+                if not previous:
+                    best[sid] = candidate
+                    continue
+                # The desktop and CLI mirror summary rows, even when only one has the visible transcript.
+                def quality(record):
+                    return (rank[record['transcript_state']],record['updated_at'])
+                primary, other = sorted((previous,candidate),key=quality,reverse=True)
+                if primary['title']==sid and other['title']!=sid:
+                    primary['title']=other['title']
+                best[sid]=primary
+        yield from best.values()
 
     def sessions(self):
         return self._rows()
@@ -108,7 +145,7 @@ class Antigravity(Adapter):
 
     def _read(self, row, result):
         current = self.find(row['id'])
-        if not current:
+        if not current or row.get('revision')!=current['revision'] or row.get('source_ref')!=current['source_ref']:
             raise FileNotFoundError('原生会话不存在。')
         sid = current['id']
         src = Path(current['source_ref'])

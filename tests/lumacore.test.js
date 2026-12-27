@@ -17,15 +17,15 @@ function context(extra={}){
 
 test('resource navigation has one model/material entrance and preserves action IDs and module order',()=>{
   const routes=[...index.matchAll(/data-page="([^"]+)"/g)].map(m=>m[1]);
-  const expected=['overview','models','assets','workflows','projects','reports','traces','capabilities','collaboration','workspace','files','lifecycle','organizer','settings'];
+  const expected=['overview','continuity','models','assets','workflows','projects','reports','traces','capabilities','collaboration','workspace','files','lifecycle','organizer','settings'];
   assert.deepEqual(routes,expected);assert.equal(new Set(routes).size,routes.length);
   for(const id of ['app','sidebar','nav','sidebar-status','main','topbar','menu-toggle','nav-back','nav-back-label','page-title','jobbar','global-search','btn-check-updates','btn-rescan','page','drawer','drawer-mask','lightbox','modal-mask','modal','toast'])assert.equal([...index.matchAll(new RegExp(`id="${id}"`,'g'))].length,1,id);
   assert(index.indexOf('lumacore.css')>index.indexOf('collaboration.css'));
-  for(const module of ['navigation.js','harnesses.js','workspace.js','collaboration.js','workcenter.js','capabilities.js','context-menu.js'])assert(index.indexOf(`src="${module}"`)<index.indexOf('src="app.js"'));
+  for(const module of ['navigation.js','harnesses.js','workspace.js','collaboration.js','workcenter.js','capabilities.js','context-menu.js','continuity.js'])assert(index.includes(`src="${module}"`)&&index.indexOf(`src="${module}"`)<index.indexOf('src="app.js"'));
   assert(index.indexOf('src="media.js"')<index.indexOf('src="app.js"'));
   assert.match(index,/资源管理/);assert.match(index,/项目与协作/);assert.match(index,/工作区与维护/);
   assert(!index.includes('出图图库'));assert(!index.includes('模型资产'));
-  assert.match(index,/brand-lumacore\.svg/);assert.match(index,/v2\.13\.11/);
+  assert.match(index,/brand-lumacore\.svg/);assert.match(index,/v2\.14\.0/);
   assert.match(index,/<title>曜核 · AI 资产与协作工作台<\/title>/);assert.match(index,/<b>曜核<\/b>/);
   assert(!index.includes('LUMACORE'));assert(!index.includes('LumaCore'));assert(!index.includes('曜瞳'));
 });

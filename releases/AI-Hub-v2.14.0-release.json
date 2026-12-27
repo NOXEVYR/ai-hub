@@ -1,0 +1,19 @@
+{
+  "version": "2.14.0",
+  "packages": [
+    {
+      "name": "AI-Hub-v2.14.0-Source.zip",
+      "bytes": 1621835,
+      "sha256": "d7e66f2e9b388103a6668eaad50f1ac06579767810c7341dd7ef3d5726b166f4",
+      "files": 298,
+      "kind": "Source"
+    },
+    {
+      "name": "AI-Hub-v2.14.0-Windows-x64.zip",
+      "bytes": 2042847,
+      "sha256": "81a795e518f6139f685b432213a5315f2c1b3046061d9b6da43cbec49f131d52",
+      "files": 299,
+      "kind": "Windows-x64"
+    }
+  ]
+}

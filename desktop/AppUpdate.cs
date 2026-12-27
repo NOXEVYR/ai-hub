@@ -22,6 +22,9 @@ namespace AIHub.Desktop
 
         internal static Dictionary<string, object> Status()
         {
+            // Exit also reads this status. Never consult a port owner without
+            // verifying the local control record and current instance first.
+            ReadControlAndVerifyService();
             var request = Request("GET", "/api/app-update/status");
             return Read(request);
         }
@@ -96,6 +99,8 @@ namespace AIHub.Desktop
             string controlPath = Path.Combine(Hub.Cache, "server-control.json");
             if (!File.Exists(controlPath)) throw new InvalidOperationException("本机服务尚未提供更新控制接口，请从托盘重试打开工作台。");
             Dictionary<string, object> control = Serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(controlPath, Encoding.UTF8));
+            if (!Hub.LocalControlMatches(control))
+                throw new InvalidOperationException("本机服务身份已变化，更新操作已停止。");
             bool absent;
             Dictionary<string, object> health = Hub.ReadControlHealth(out absent);
             if (absent || !Hub.ControlMatches(control, health))
@@ -687,7 +692,7 @@ namespace AIHub.Desktop
             string current = Value(status, "current_version");
             stateLabel.Text = StateText(state) + (String.IsNullOrEmpty(channel) ? "" : " · " + (channel == "candidate" ? "候选版" : channel));
             stateLabel.ForeColor = state == "failed" ? Coral : (state == "ready" || state == "succeeded" ? Mint : Ink);
-            currentVersionValue.Text = BreakVersion(String.IsNullOrEmpty(current) ? "2.13.11" : current);
+            currentVersionValue.Text = BreakVersion(String.IsNullOrEmpty(current) ? "2.14.0" : current);
             latestVersionValue.Text = BreakVersion(String.IsNullOrEmpty(latest) ? "—" : latest);
             currentVersionValue.Font = !String.IsNullOrEmpty(current) && current.Length > 18 ? LongVersionFont : VersionFont;
             latestVersionValue.Font = !String.IsNullOrEmpty(latest) && latest.Length > 18 ? LongVersionFont : VersionFont;

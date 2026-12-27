@@ -33,6 +33,7 @@ Legacy artifacts without category remain pending review; other_text explicitly a
 Keep the claim lease_token private; pass it only to ownership operations.
 task_handoff returns a task to the pull queue; it does not launch another application.
 Use project_resume with the project name to locate current work, the latest handoff and file pointers.
+Use work_search with a keyword to find related projects, documents, shared sessions and files, tasks, approved memories and declared capabilities. Search hits are pointers, not permission to execute.
 Use document_search for bounded catalog metadata. A building response can be retried after retry_after_seconds.
 Use document_read with a selected document ID for a bounded excerpt of a locally authorized text preview.
 Only enabled, user-registered harnesses with clients that actively poll can receive work. No arbitrary command execution.
@@ -144,6 +145,11 @@ DEFINITIONS = [
           'offset': {'type': 'integer', 'minimum': 0, 'maximum': 409600},
           'max_chars': {'type': 'integer', 'minimum': 1, 'maximum': 12000},
           'preview_sha256': dict(field(max_length=64), pattern=r'^[0-9a-f]{64}$')}, ('document_id',), read_only=True),
+    spec('work_search','Find cross-tool metadata by keyword. Session and file hits require a current user-shared trace. Only approved memories are searchable. No transcript or document body.',
+         {'query':field(max_length=300),
+          'group':field(('all','projects','documents','sessions','files','tasks','memories','capabilities')),
+          'page':{'type':'integer','minimum':1,'maximum':100000},
+          'size':{'type':'integer','minimum':1,'maximum':30}},('query',),read_only=True),
     spec('trace_search','Search only conversation snapshots the user explicitly shared in this workspace. Search by keyword, tool or file path.',
          {'q':field(max_length=500),'file':field(max_length=2048),'file_exact':field(max_length=2048),'tool':field(max_length=80),
           'page':{'type':'integer','minimum':1,'maximum':1000000}},read_only=True),
@@ -485,7 +491,7 @@ class Bridge:
             return {'protocolVersion': version if version in VERSIONS else VERSIONS[0],
                     'capabilities': {'tools': {'listChanged': False},
                                      'resources': {'subscribe': False, 'listChanged': False}},
-                    'serverInfo': {'name': 'aihub-collaboration', 'version': '2.13.12'},
+                    'serverInfo': {'name': 'aihub-collaboration', 'version': '2.14.0'},
                     'instructions': GUIDE}
         if method == 'notifications/initialized':
             if self.initialized:
@@ -589,8 +595,8 @@ def main():
     parser.add_argument('--client-id', required=True)
     parser.add_argument('--client-name', help='Optional self-declared client display name; defaults to the stable client ID')
     parser.add_argument('--tool', required=True, type=tool_slug)
-    parser.add_argument('--action', choices=('report_submit', 'report_outbox_list', 'report_outbox_retry'),
-                        help='One-shot generic CLI: read a JSON argument object from stdin, emit safe delivery JSON')
+    parser.add_argument('--action', choices=('work_search', 'report_submit', 'report_outbox_list', 'report_outbox_retry'),
+                        help='One-shot CLI. Read a UTF-8 JSON object from stdin for a scoped search or report operation.')
     args = parser.parse_args()
     try:
         bridge = Bridge(args.port if args.port is not None else 8765, args.client_id, args.tool,
@@ -599,12 +605,17 @@ def main():
         parser.error(str(exc))
     try:
         if args.action:
+            if args.action == 'work_search' and not args.install_root:
+                raise ValueError('Work search requires an installation-bound service identity')
             raw = sys.stdin.buffer.read(MAX_LINE + 1)
             if len(raw) > MAX_LINE:
                 raise ValueError('Input exceeds size limit')
-            payload = json.loads(raw.decode('utf-8')) if raw.strip() else {}
+            payload = json.loads(raw.decode('utf-8-sig')) if raw.strip() else {}
             validate(BY_NAME['aihub_' + args.action]['inputSchema'], payload)
             result = bridge.call_tool(args.action, payload)
+            if args.action == 'work_search':
+                sys.stdout.buffer.write((json.dumps(result,ensure_ascii=False)+'\n').encode('utf-8'))
+                return 0
             print(json.dumps(result, ensure_ascii=False))
             return 0 if args.action == 'report_outbox_list' or result.get('status') == 'submitted' else 1
         return serve(bridge, sys.stdin.buffer, sys.stdout.buffer)

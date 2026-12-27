@@ -4,6 +4,7 @@ import json
 import collections
 import copy
 import functools
+import hashlib
 import mimetypes
 import os
 import re
@@ -266,6 +267,50 @@ def overview(db, cfg, params, body):
         "top_used": top_used, "recent_models": recent,
         "uptime_s": int(_now() - _started),
     })
+
+
+def model_governance_report(db, cfg, params, body):
+    """Explicit metadata diagnostic; never refreshes or rewrites the index."""
+    from . import model_governance
+    def number(key, default, minimum, maximum):
+        value = params.get(key, str(default))
+        if isinstance(value, list):
+            if len(value) != 1:
+                raise ValueError('查询参数不能重复。')
+            value = value[0]
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,16}', value):
+            raise ValueError('诊断分页参数无效。')
+        result = int(value)
+        if not minimum <= result <= maximum:
+            raise ValueError('诊断分页参数超出范围。')
+        return result
+    def binding(current):
+        scope, args = _source_scope(current)
+        payload = [current.get('ai_root'), current.get('workspace_managed'), scope, args]
+        token = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode('utf-8')).hexdigest()
+        return scope, args, token
+    try:
+        limit = number('limit', 1000, 1, model_governance.MAX_ROWS)
+        after = number('after_id', 0, 0, 9007199254740991)
+        with organization.LOCK:
+            scope, args, token = binding(cfg)
+            if after and _q(params, 'scope_token') != token:
+                return _err('诊断来源已变化或续读凭据缺失，请从首批重新核对。', 409)
+            rows = db.query('SELECT rowid_pk,path,filename,size,missing FROM models WHERE (' + scope +
+                            ') AND rowid_pk>? ORDER BY rowid_pk LIMIT ?', args + [after, limit + 1])
+        more = len(rows) > limit
+        report = model_governance.build_report(rows[:limit])
+        with organization.LOCK:
+            if binding(cfg)[2] != token:
+                return _err('诊断期间工作环境或来源发生变化，请重新核对。', 409)
+        report['coverage'] = {'kind': 'current_source_index_batch', 'after_id': after, 'limit': limit,
+                              'has_more': more, 'next_after_id': rows[limit - 1]['rowid_pk'] if more else None,
+                              'scope_token': token, 'whole_scope': after == 0 and not more,
+                              'cross_batch_totals_supported': False,
+                              'unavailable_sources_included': cfg.get('workspace_managed') is not True}
+        return _json_bytes(report)
+    except ValueError as error:
+        return _err(str(error))
 
 
 def models_list(db, cfg, params, body):
@@ -561,6 +606,29 @@ def check_updates_start(db, cfg, params, body):
     b = body or {}
     jobs.run_update_check(db, cfg, scope=b.get("scope", "all"), limit=_int(b.get("limit"), 0))
     return _json_bytes({"ok": True})
+
+
+def check_updates_cancel(db, cfg, params, body):
+    """Request cooperative cancellation of exactly one model-check job.
+
+    This does not change model data or release activity admission. It deliberately
+    avoids the model mutation lock: a stop request must remain usable while the
+    worker is waiting on a network response or a completed write. The worker owns
+    its final state and gate release. Existing HTTP Host/Origin checks still apply.
+    """
+    if (not isinstance(body, dict) or set(body) != {'job_id'} or
+            not isinstance(body.get('job_id'), str) or
+            not re.fullmatch(r'[0-9a-f]{32}', body['job_id'])):
+        return _json_bytes({'error': '请刷新任务状态后取消当前检查。',
+                            'code': 'invalid_request'}, 400)
+    result = jobs.request_cancel('check-updates', body['job_id'])
+    job = result.get('job') or {}
+    value = dict(result, job_id=body['job_id'], status=job.get('status'),
+                 cancel_requested=bool(job.get('cancel_requested')))
+    if result.get('reason') in {'requested', 'already_requested', 'not_running'}:
+        return _json_bytes(value)
+    value.update(error='检查任务已变化，请刷新后再操作。', code='job_changed')
+    return _json_bytes(value, 409)
 
 
 def media_list(db, cfg, params, body):
@@ -1285,6 +1353,8 @@ def capabilities_request(db, cfg, params, body):
             result = capabilities.execute(snapshot, 'capability_' + action, payload, actor='ui')
             response_root = snapshot.get('ai_root', '')
             if action == 'discover':
+                from . import continuity
+                result = {**result, 'interfaces': continuity.local_interfaces() + result.get('interfaces',[])}
                 result = {**result, 'configured_sources': snapshot.get('capability_sources', []), 'sources_revision': source_revision(snapshot)}
         return _json_bytes({**result, 'workspace_root': response_root, 'root': response_root})
     except PermissionError as error:
@@ -1400,7 +1470,32 @@ def trace_request(db, cfg, params, body):
         return _err('本机会话索引暂不可用，请稍后重试。',503)
 
 
+def continuity_request(db, cfg, params, body):
+    from . import continuity
+    operation = _q(params, 'action')
+    snapshot = copy.deepcopy(cfg)
+    try:
+        if set(params) != {'action'} or type(body) is not dict:
+            raise ValueError('工作接续只接受指定的本机请求。')
+        payload = dict(body)
+        root = payload.pop('_workspace_root', None)
+        if not isinstance(root,str) or not root or cfgmod._key(root)!=cfgmod._key(snapshot.get('ai_root') or ''):
+            return _err('工作区已切换，请重新打开工作接续。',409)
+        if operation=='search':
+            return _json_bytes(continuity.search(snapshot,payload))
+        if operation=='verify-refs':
+            return _json_bytes(continuity.verify_refs(snapshot,payload))
+        if payload or operation not in ('status','connections'):
+            raise ValueError('无法识别工作接续请求。')
+        return _json_bytes(getattr(continuity,operation)(snapshot))
+    except (ValueError, TypeError):
+        return _err('无法读取工作区，请核对检索条件与根目录。',400)
+    except (OSError, sqlite3.Error):
+        return _err('本机索引暂时不可用。',503)
+
+
 ROUTES = [
+    ('POST', r'^/api/continuity/(?P<action>status|search|connections|verify-refs)$', continuity_request),
     ('GET', r'^/api/traces/(?P<action>status|sessions|session)$', trace_request),
     ('POST', r'^/api/traces/(?P<action>sync|cancel|share|review|preview|recycle)$', trace_request),
     ('GET', r'^/api/file-lifecycle$', file_lifecycle_request),
@@ -1423,11 +1518,12 @@ ROUTES = [
     ("GET", r"^/api/organizer/status$", organizer_status),
     ("GET", r"^/api/organizer/plan$", organizer_plan),
     ("POST", r"^/api/organizer/(?P<action>preview|apply|undo)$", organizer_action),
-    ("GET", r"^/api/health$", lambda db, cfg, params, body: _json_bytes({"app": "ai-hub", "version": "2.13.11", "desktop_shell_version": "2.13.11", "jobs_running": any(j["status"] == "running" for j in jobs.get_jobs())})),
+    ("GET", r"^/api/health$", lambda db, cfg, params, body: _json_bytes({"app": "ai-hub", "version": "2.14.0", "desktop_shell_version": "2.14.0", "jobs_running": any(j["status"] == "running" for j in jobs.get_jobs())})),
     ("GET", r"^/api/management$", management_summary),
     ("GET", r"^/api/workflows$", workflow_summary),
     ("GET", r"^/api/overview$", overview),
     ("GET", r"^/api/models$", models_list),
+    ("GET", r"^/api/models/governance$", model_governance_report),
     ("POST", r"^/api/models/classify$", models_classify),
     ("GET", r"^/api/model/(?P<id>\d+)$", model_detail),
     ("POST", r"^/api/model/(?P<id>\d+)/source$", model_set_source),
@@ -1436,6 +1532,7 @@ ROUTES = [
     ("POST", r"^/api/model/(?P<id>\d+)/edit$", model_edit),
     ("POST", r"^/api/model/(?P<id>\d+)/reveal$", model_reveal),
     ("POST", r"^/api/models/check-updates$", check_updates_start),
+    ("POST", r"^/api/models/check-updates/cancel$", check_updates_cancel),
     ("GET", r"^/api/media$", media_list),
     ("GET", r"^/api/images$", images_list),
     ("POST", r"^/api/image/delete$", image_delete),

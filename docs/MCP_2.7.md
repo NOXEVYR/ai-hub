@@ -2,6 +2,8 @@
 
 ## 从项目或文件继续工作
 
+2.14.0 可先用 `aihub_work_search` 传入 `query` 检索七类记录，随后按命中的编号调用原有的项目、文档及已共享会话工具。已接入的工作端也可通过 `--action work_search` 从标准输入传入 JSON。详见[工作接续](WORK_CONTINUITY.md)。
+
 在「跨工具项目」选择「继续这个项目」，或调用 `aihub_project_resume` 并传入项目显示名、目录名或稳定项目 ID。同名项目返回候选目录。结果包括待领取和执行中任务、最近完成摘要、最后一次交接、下一步及相关文档。交接时可在 `aihub_task_handoff` 中填写 `next_step`，旧记录仍按原摘要显示。执行任务继续遵循上下文确认与独占领取流程。
 
 `aihub_document_search` 支持项目和关键词检索，每页最多 30 条；`aihub_document_read` 用命中的文档 ID 读取已校验的文本摘录。续读时传回 `next_offset` 和 `preview_sha256`。首次建立大目录索引时，收到 `building` 的客户端按返回的间隔重试。

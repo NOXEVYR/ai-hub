@@ -34,6 +34,7 @@ class CatalogIndexTests(unittest.TestCase):
                     (wc.list_documents, {'task_id': ':unknown:'}),
                     (wc.list_projects, {'entry_kind': 'all', 'query': 'REPORT', 'task_id': ':unknown:'}),
                     (wc.list_projects, {'entry_kind': 'all', 'query': '检验报告'}),
+                    (wc.list_projects, {'entry_kind': 'resumable', 'query': '检验报告'}),
                     (wc.list_projects, {'entry_kind': 'all', 'source_type': 'codex'})]
         with mock.patch.object(index, 'MIN_RECORDS', 100000):
             expected = [fn(self.cfg, params) for fn, params in requests]

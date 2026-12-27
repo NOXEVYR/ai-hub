@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import stat
+import socket
 import tempfile
 
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -266,7 +267,7 @@ def default_config(use_environment=True):
         'catalog_dir': os.path.join(ai_root, '00_Management', 'Catalogs') if ai_root else '',
         'ignore_dirs': sorted(DEFAULT_IGNORE_DIRS),
         'organizer': {'enabled': False, 'root': '', 'on_startup': False},
-        'server': {'host': '127.0.0.1', 'port': 8765},
+        'server': {'host': '127.0.0.1'},
         'network': {'civitai_base': 'https://civitai.com', 'hf_base': 'https://huggingface.co',
                     'civitai_token': '', 'proxy': '', 'request_interval': 1.2},
     }
@@ -286,6 +287,40 @@ def _read_config(path):
     return cfg
 
 
+def _new_local_port():
+    # Ask the kernel, never probe a fixed third-party endpoint. The actual
+    # listener also binds exclusively, so losing a race fails closed.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+        if port != 8765:  # Keep the optional AgentRoom endpoint free even if it starts later.
+            return port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as alternate:
+            alternate.bind(('127.0.0.1', 0))
+            return alternate.getsockname()[1]
+
+
+def startup_port(*, allow_ephemeral=False):
+    """Persist an installation's first port once, without changing explicit ports."""
+    from .service_control import _file_lock
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with _file_lock(os.path.join(DATA_DIR, 'port-init.lock')):
+        if not os.path.exists(CONFIG_PATH):
+            return load_config()['server']['port']
+        cfg = _read_config(CONFIG_PATH)
+        server = cfg.setdefault('server', {})
+        if 'port' not in server:
+            server['port'] = _new_local_port()
+            save_config(cfg)
+        port = server['port']
+        # Direct server fixtures can request an ephemeral bind; desktop ports must be stable.
+        if allow_ephemeral and type(port) is int and port == 0:
+            return 0
+        if type(port) is not int or not 1024 <= port <= 65535:
+            raise ValueError('端口必须是 1024 至 65535 之间的整数。')
+        return port
+
+
 def load_config():
     if os.path.exists(CONFIG_PATH):
         cfg = _read_config(CONFIG_PATH)
@@ -301,6 +336,7 @@ def load_config():
         os.makedirs(REPORTS_DIR, exist_ok=True)
         return cfg
     cfg = default_config()
+    cfg['server']['port'] = _new_local_port()
     save_config(cfg)
     os.makedirs(REPORTS_DIR, exist_ok=True)
     return cfg

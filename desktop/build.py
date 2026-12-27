@@ -67,7 +67,18 @@ def remove_native_component_cache(root, cache):
     if cache is None or not cache.exists():
         return
     expected = native_component_cache(root)
-    if expected != cache or cache.resolve().parent != native_component_base().resolve():
+    if expected != cache:
+        raise ValueError("Refusing cleanup outside this fixture's installation identity")
+    try:
+        resolved = cache.resolve(strict=True)
+        # Windows packaged-app filesystem overlays can resolve a child into
+        # LocalCache while its parent retains the ordinary LocalAppData name.
+        # Accept only the same directory identity, never an arbitrary resolved
+        # parent or a package-name allowlist.
+        same_parent = resolved.parent.samefile(native_component_base())
+    except OSError as error:
+        raise ValueError("Refusing cleanup when the native component parent identity cannot be verified") from error
+    if resolved.name.casefold() != expected.name.casefold() or not same_parent:
         raise ValueError("Refusing cleanup outside this fixture's installation identity")
     pending = [cache]
     while pending:
@@ -237,7 +248,7 @@ def main():
               "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
               "architecture": "x64", "subsystem": "Windows GUI", "sdk": SDK_VERSION,
               "sdk_sha256": SDK_SHA256, "contains_user_data": False,
-              "display_name": "曜核", "desktop_version": "2.13.11.0",
+              "display_name": "曜核", "desktop_version": "2.14.0.0",
               "icon_sha256": hashlib.sha256((ROOT / "frontend/brand.ico").read_bytes()).hexdigest()}
     output.with_suffix(".build.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False))

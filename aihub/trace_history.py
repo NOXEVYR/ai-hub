@@ -141,6 +141,11 @@ def _sync(cfg,selected,job):
                 # temporarily omit a row. Keep local provenance, revoke sharing
                 # and require a fresh read before displaying its text again.
                 con.execute("UPDATE sessions SET state='source_unavailable',shared='',indexed='' WHERE tool=? AND seen<>?",(tool,scan))
+                if hasattr(adapter,'archived_ids'):
+                    missing = [r[0] for r in con.execute('SELECT native_id FROM sessions WHERE tool=? AND seen<>?',(tool,scan))]
+                    archived = adapter.archived_ids(missing)
+                    con.executemany("UPDATE sessions SET state='archived' WHERE tool=? AND seen<>? AND key=?",
+                                    ((tool,scan,_session_key(tool,sid)) for sid in archived))
                 con.execute('INSERT OR REPLACE INTO scans VALUES(?,?,?)',(tool,time.time(),''))
             if pending:
                 pending.sort(key=lambda item:float(item[2].get('updated_at') or 0),reverse=True)
@@ -208,7 +213,7 @@ def status(cfg):
     with _db(cfg) as con:
         totals={r['tool']:dict(r) for r in con.execute(
             "SELECT tool,count(*) AS sessions,sum(indexed=revision) AS indexed,sum(partial) AS partial,"
-            "sum(state='source_unavailable') AS unavailable FROM sessions GROUP BY tool")}
+                "sum(state='source_unavailable') AS unavailable,sum(state='archived') AS archived FROM sessions GROUP BY tool")}
         scans={r['tool']:dict(r) for r in con.execute('SELECT * FROM scans')}
     result=[]
     for tool,adapter in adapters(cfg).items():

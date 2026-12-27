@@ -810,7 +810,7 @@ def list_projects(cfg, params=None):
     page, page_size = _pagination(params)
     _filtered([], params)
     kind = params.get('entry_kind', 'all' if params.get('project_id') else 'project')
-    if not isinstance(kind, str) or kind not in {'project', 'candidate', 'template', 'source', 'all'}:
+    if not isinstance(kind, str) or kind not in {'project', 'candidate', 'template', 'source', 'all', 'resumable'}:
         raise ValueError('项目目录分类不受支持。')
     if params.get('source_type') is not None and not isinstance(params['source_type'], str):
         raise ValueError('来源类型格式不正确。')
@@ -827,7 +827,10 @@ def list_projects(cfg, params=None):
     query = params.get('query', '').casefold()
     result = []
     for p in grouped.values():
-        if kind != 'all' and p['entry_kind'] != kind:
+        if kind == 'resumable':
+            if p['entry_kind'] != 'project' and not p['task_count']:
+                continue
+        elif kind != 'all' and p['entry_kind'] != kind:
             continue
         if params.get('project_id') and p['id'] != params['project_id']:
             continue

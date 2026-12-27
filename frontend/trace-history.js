@@ -40,7 +40,7 @@
         '<button type="button" class="btn small ghost" data-file-search="'+i+'">反查会话</button> <button type="button" class="btn small ghost" data-file-review="'+i+'">清理复核</button>'+
         (f.review?'<span> · '+(f.review==='keep'?'已保留':'待复核')+'</span>':'')+'</div>').join('');
     return '<div class="panel-head"><h2>'+esc(d.title)+'</h2>'+button('close','关闭')+'</div><div class="body"><p>'+esc(toolNames[d.tool]||d.tool)+' · '+esc(d.cwd||'未记录工作目录')+'</p>'+
-      (d.ready?button('share',d.shared?'取消共享给 AI':'共享本次摘录给 AI'):'<p>尚未完成内容索引。</p>')+
+      (d.ready?button('share',d.shared?'取消共享给 AI':'共享本次摘录给 AI'):d.state==='archived'?'<p>会话已由原工具归档。仅保留旧的索引条目，摘录和共享已停用。</p>':'<p>尚未完成内容索引。</p>')+
       '<details class="trace-files"'+(d.files.length<9||fileQuery?' open':'')+'><summary>关联文件（'+d.files.length+'）</summary>'+(files||'<p>当前摘录未发现文件证据。</p>')+'</details><div id="trace-review" role="status"></div>'+
       '<h3>对话摘录（'+d.messages.length+'）</h3>'+(d.state==='first_user_excerpt'?'<p>此摘录来自 Codex 保存的首条用户发言。</p>':d.partial?'<p>显示已索引的部分记录。</p>':'')+
       (messages||'<p>此来源当前没有可展示的用户或助手消息。</p>')+'</div>';
@@ -67,7 +67,7 @@
         const result=await api('/api/traces/sessions?'+new URLSearchParams({...state,_workspace_root:root}));
         if(!active()||listSerial!==seq)return;
         get('count').textContent=result.total+' 条会话 · 第 '+state.page+' 页';
-        get('results').innerHTML=result.items.map(i=>'<div class="trace-row"><button class="btn small ghost" data-session="'+esc(i.key)+'">'+esc(i.title)+'</button><span>'+esc(toolNames[i.tool]||i.label)+' · '+esc(showDate(i.updated))+(i.ready?(i.partial?' · 部分摘录':''):i.state==='source_unavailable'?' · 来源暂缺':i.state==='unreadable'?' · 暂不可读':' · 等待索引')+'</span></div>').join('')||'<p>没有匹配记录。首次使用可选择工具后同步。</p>';
+        get('results').innerHTML=result.items.map(i=>'<div class="trace-row"><button class="btn small ghost" data-session="'+esc(i.key)+'">'+esc(i.title)+'</button><span>'+esc(toolNames[i.tool]||i.label)+' · '+esc(showDate(i.updated))+(i.ready?(i.partial?' · 部分摘录':''):i.state==='archived'?' · 已归档':i.state==='source_unavailable'?' · 来源暂缺':i.state==='unreadable'?' · 暂不可读':' · 等待索引')+'</span></div>').join('')||'<p>没有匹配记录。首次使用可选择工具后同步。</p>';
         get('prev').disabled=state.page<=1;get('next').disabled=state.page*30>=result.total;
         get('results').querySelectorAll('[data-session]').forEach(b=>b.onclick=()=>open(b.dataset.session).catch(fail));
       }
@@ -103,7 +103,7 @@
         if(root&&root!==s.workspace_root){go({q:'',file:'',page:1});return;}
         root=s.workspace_root;
         if(!get('tool').options.length){get('tool').innerHTML='<option value="">全部工具</option>'+s.sources.map(t=>'<option value="'+esc(t.tool)+'">'+esc(toolNames[t.tool]||t.tool)+'</option>').join('');get('tool').value=state.tool;}
-        get('sources').innerHTML=s.sources.map(t=>'<p>'+esc(toolNames[t.tool]||t.tool)+' · '+(t.available?'来源可用':'本机未发现来源')+' · '+(t.indexed||0)+' / '+(t.sessions||0)+' 条已索引'+(t.scan?.error?' · '+esc(t.scan.error):'')+'</p>').join('');
+        get('sources').innerHTML=s.sources.map(t=>'<p>'+esc(toolNames[t.tool]||t.tool)+' · '+(t.available?'来源可用':'本机未发现来源')+' · '+(t.indexed||0)+' / '+(t.sessions||0)+' 条已索引'+(t.archived?' · '+t.archived+' 条已归档':'')+(t.scan?.error?' · '+esc(t.scan.error):'')+'</p>').join('');
         const j=s.job;
         get('sync').disabled=!!j.running;get('cancel').hidden=!j.running;
         get('progress').textContent=j.running?'正在同步 '+(toolNames[j.tool]||j.tool)+' · 已发现 '+j.seen+' 条，更新 '+j.indexed+' 条':j.seen!=null?(j.cancelled?'已暂停':'同步结束')+' · 已发现 '+j.seen+' 条，更新 '+j.indexed+' 条，读取异常 '+j.errors+' 条':'';
@@ -112,7 +112,14 @@
       }
       get('sync').onclick=async()=>{get('sync').disabled=true;try{await post('sync',{tool:get('tool').value||'all'});if(active())await progress();}catch(e){fail(e);get('sync').disabled=false;}};
       get('cancel').onclick=async()=>{try{await post('cancel',{});if(active())await progress();}catch(e){fail(e);}};
-      try{await progress();}catch(e){fail(e);}
+      try{
+        await progress();
+        const key=params.get('session'), expected=params.get('workspace');
+        if(active()&&key&&/^[a-f0-9]{64}$/.test(key)){
+          if(expected&&expected!==root)throw new Error('工作区已切换，请重新搜索会话。');
+          await open(key);
+        }
+      }catch(e){fail(e);}
     };
   }
   return {createPage,detailHTML,showToolNavigation};

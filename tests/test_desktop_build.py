@@ -156,6 +156,71 @@ class NativeInitializationGateTests(unittest.TestCase):
                 self.assertFalse(own.exists())
                 self.assertEqual(sentinel.read_bytes(), b"other installation")
 
+    def redirected_cleanup_fixture(self, different_name=False):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        folder = Path(temporary.name)
+        root = folder / "owned-fixture"
+        root.mkdir()
+        base = folder / "synthetic-local-app-data/AIHub/components"
+        with patch.object(build, "native_component_base", return_value=base):
+            own = build.native_component_cache(root)
+        own.mkdir(parents=True)
+        (own / "component.dll").write_bytes(b"owned fixture")
+        physical_parent = folder / "synthetic-overlay/LocalCache/Local/AIHub/components"
+        physical = physical_parent / ("f" * 24 if different_name else own.name)
+        original_resolve = Path.resolve
+
+        def redirected_resolve(path, *args, **kwargs):
+            return physical if path == own else original_resolve(path, *args, **kwargs)
+
+        return root, base, own, physical, redirected_resolve
+
+    def test_cleanup_accepts_different_resolved_parent_path_only_for_same_identity(self):
+        root, base, own, physical, resolve = self.redirected_cleanup_fixture()
+        self.assertNotEqual(physical.parent, base)
+        with patch.object(build, "native_component_base", return_value=base), \
+                patch.object(Path, "resolve", autospec=True, side_effect=resolve), \
+                patch.object(Path, "samefile", autospec=True, return_value=True) as samefile, \
+                patch.object(build.shutil, "rmtree") as remove:
+            build.remove_native_component_cache(root, own)
+            samefile.assert_called_once_with(physical.parent, base)
+            remove.assert_called_once_with(own)
+
+    def test_cleanup_rejects_foreign_resolved_parent_even_with_expected_cache_name(self):
+        root, base, own, physical, resolve = self.redirected_cleanup_fixture()
+        with patch.object(build, "native_component_base", return_value=base), \
+                patch.object(Path, "resolve", autospec=True, side_effect=resolve), \
+                patch.object(Path, "samefile", autospec=True, return_value=False) as samefile, \
+                patch.object(build.shutil, "rmtree") as remove:
+            with self.assertRaisesRegex(ValueError, "outside this fixture"):
+                build.remove_native_component_cache(root, own)
+            samefile.assert_called_once_with(physical.parent, base)
+            remove.assert_not_called()
+        self.assertEqual((own / "component.dll").read_bytes(), b"owned fixture")
+
+    def test_cleanup_rejects_unverifiable_parent_identity(self):
+        root, base, own, physical, resolve = self.redirected_cleanup_fixture()
+        with patch.object(build, "native_component_base", return_value=base), \
+                patch.object(Path, "resolve", autospec=True, side_effect=resolve), \
+                patch.object(Path, "samefile", autospec=True, side_effect=OSError("identity unavailable")), \
+                patch.object(build.shutil, "rmtree") as remove:
+            with self.assertRaisesRegex(ValueError, "identity cannot be verified"):
+                build.remove_native_component_cache(root, own)
+            remove.assert_not_called()
+        self.assertEqual((own / "component.dll").read_bytes(), b"owned fixture")
+
+    def test_cleanup_rejects_resolved_cache_name_change_even_with_same_parent(self):
+        root, base, own, physical, resolve = self.redirected_cleanup_fixture(different_name=True)
+        with patch.object(build, "native_component_base", return_value=base), \
+                patch.object(Path, "resolve", autospec=True, side_effect=resolve), \
+                patch.object(Path, "samefile", autospec=True, return_value=True), \
+                patch.object(build.shutil, "rmtree") as remove:
+            with self.assertRaisesRegex(ValueError, "outside this fixture"):
+                build.remove_native_component_cache(root, own)
+            remove.assert_not_called()
+        self.assertEqual((own / "component.dll").read_bytes(), b"owned fixture")
+
     def test_native_failure_is_a_build_failure(self):
         with self.assertRaises(subprocess.CalledProcessError):
             self.run_fixture(subprocess.CalledProcessError(1, ["native-probe"]))

@@ -390,6 +390,20 @@ def _task_parent(task, kind, root):
     return expected
 
 
+def _physical_task_root(task):
+    """Recover path spelling from our immutable assigned work path, not the case-folded DB key."""
+    try:
+        paths = json.loads(task['paths'])
+        work = Path(paths['work'])
+        root = work.parents[4]
+    except (ValueError, TypeError, KeyError, IndexError):
+        raise ValueError('任务路径记录无效。') from None
+    expected = root / '40_Projects' / task['project'] / 'Work' / 'AIHub' / task['id']
+    if not work.is_absolute() or '..' in work.parts or work != expected or config._key(root) != task['root']:
+        raise ValueError('任务路径不属于登记的工作环境。')
+    return root
+
+
 def _report_list_budget():
     return {'remaining_bytes': REPORT_LIST_VALIDATION_BYTES,
             'deadline': time.monotonic() + REPORT_LIST_VALIDATION_SECONDS}
@@ -439,7 +453,7 @@ def _report_submission(con, task, verify_content=True, report_budget=None):
             if report['size'] > MAX_REPORT_BYTES:
                 failures.append('报告超过 1 MiB 验证范围，历史文件保留；请提交小型正式报告，将大型交付资料登记为 output。')
                 continue
-            parent = _task_parent(task, 'report', task['root'])
+            parent = _task_parent(task, 'report', _physical_task_root(task))
             if not config._within(report['path'], parent):
                 raise ValueError('报告不在任务目录。')
             if verify_content:

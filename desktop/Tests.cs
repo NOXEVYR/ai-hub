@@ -213,6 +213,10 @@ namespace AIHub.Desktop
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Hub.Port = port;
+            Hub.Cache = Hub.Root;
+            File.WriteAllText(Path.Combine(Hub.Cache, "server-control.json"),
+                new JavaScriptSerializer().Serialize(Control(Hub.Root, port)));
             var respond = Task.Run(() =>
             {
                 using (var client = listener.AcceptTcpClient())
@@ -234,11 +238,8 @@ namespace AIHub.Desktop
         {
             Hub.Root = folder;
             Hub.Cache = Path.Combine(folder, "data", "desktop");
-            var probe = new TcpListener(IPAddress.Loopback, 0);
-            probe.Start();
-            Hub.Port = ((IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop();
-            Hub.Url = "http://127.0.0.1:" + Hub.Port + "/";
+            Hub.Port = 0;
+            Hub.Url = null;
             File.Copy(Path.Combine(sourceRoot, "launcher.pyw"), Path.Combine(folder, "launcher.pyw"), true);
             File.WriteAllText(Path.Combine(folder, "server.py"),
                 "import ctypes,json,os,sys,threading\nfrom http.server import BaseHTTPRequestHandler,HTTPServer\n" +
@@ -250,6 +251,8 @@ namespace AIHub.Desktop
                 "  self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)\n" +
                 " def log_message(self,*args): pass\n" +
                 "server=HTTPServer(('127.0.0.1',int(sys.argv[sys.argv.index('--port')+1])),Handler)\n" +
+                "Path('data/desktop').mkdir(exist_ok=True)\n" +
+                "Path('data/desktop/server-control.json').write_text(json.dumps(dict(schema='ai-hub-local-control-v1',instance_id='fixture-instance',port=server.server_port,install_root=str(Path.cwd().resolve()),token='a'*43)))\n" +
                 "Path('data/server.pid.json').write_text(json.dumps({'pid':os.getpid(),'source':'fixture-server'}))\n" +
                 "threading.Timer(4,server.shutdown).start()\nserver.serve_forever()\nserver.server_close()\n");
             CopyDirectory(Path.Combine(sourceRoot, "aihub"), Path.Combine(folder, "aihub"));
@@ -259,6 +262,8 @@ namespace AIHub.Desktop
             WriteTransactionMarker(folder, "helper_waiting", false, 3600);
             Check(!Hub.UpdateStartupPending(), "dead update marker is left for the existing startup recovery path");
             Check(Hub.EnsureService() == "started", "cold startup in isolated Unicode path");
+            Check(Hub.Port >= 1024 && Hub.Port == Hub.ReadPort(Path.Combine(folder, "data", "config.json")) &&
+                Hub.Url == "http://127.0.0.1:" + Hub.Port + "/", "desktop follows the first-run port persisted by launcher");
             var recovery = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
                 File.ReadAllText(Path.Combine(folder, "data", "app-updates", "result.json"), Encoding.UTF8));
             Check(!File.Exists(Path.Combine(folder, "data", "app-updates", "install-lock.json")) &&
@@ -267,6 +272,12 @@ namespace AIHub.Desktop
             string pidRecord = Path.Combine(folder, "data", "server.pid.json");
             string before = File.ReadAllText(pidRecord);
             Check(Hub.EnsureService() == "reused" && File.ReadAllText(pidRecord) == before, "cold-started service reused without replacing PID");
+            var replacement = Control(Hub.Root, Hub.Port);
+            replacement["instance_id"] = "other-instance";
+            var replacementHealth = ControlHealth(Hub.Root);
+            replacementHealth["service_instance_id"] = "other-instance";
+            Check(!Hub.ControlMatches(replacement, replacementHealth),
+                "replacing both health and local control cannot redirect this desktop's authority");
             Check(File.ReadAllText(Path.Combine(folder, "data", "console.txt")) == "0", "background Python has no console window");
             var record = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<System.Collections.Generic.Dictionary<string, object>>(before);
             using (var process = Process.GetProcessById((int)record["pid"]))
@@ -647,6 +658,38 @@ namespace AIHub.Desktop
             Check(!Hub.ShutdownService().Stopped, "uncertain late startup cannot report success");
             Hub.StartupUnconfirmed = false;
             Check(Hub.ShutdownService().Stopped, "already stopped backend permits desktop exit");
+            // Only a matching, childless failure can skip both update and shutdown traffic.
+            using (var other = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+            {
+                other.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                other.Listen(2);
+                Hub.Port = ((IPEndPoint)other.LocalEndPoint).Port;
+                Hub.Cache = Directory.CreateDirectory(Path.Combine(folder, "isolated-conflict")).FullName;
+                string resultPath = Path.Combine(Hub.Cache, "startup-" + requestId + ".json");
+                record.Remove("child_pid"); record.Remove("child_start_filetime");
+                record["child_alive"] = false;
+                record["status"] = "failed";
+                record["port_conflict"] = Hub.Port + 1;
+                File.WriteAllText(resultPath, new JavaScriptSerializer().Serialize(record));
+                Check(Hub.ReadStartupReceipt(requestId) && !Hub.CanExitWithoutService(), "wrong port cannot authorize conflict exit");
+                record["port_conflict"] = Hub.Port;
+                File.WriteAllText(resultPath, new JavaScriptSerializer().Serialize(record));
+                Check(Hub.ReadStartupReceipt(requestId) && Hub.CanExitWithoutService(), "confirmed conflict permits desktop-only exit");
+                Check(!Hub.Healthy(Hub.Port) && Hub.ShutdownService().Stopped && !other.Poll(100000, SelectMode.SelectRead),
+                    "foreign listener receives no connection at startup or exit");
+                Hub.StartupUnconfirmed = true;
+                Check(!Hub.CanExitWithoutService(), "pending child blocks shortcut");
+                Hub.StartupUnconfirmed = false;
+                File.WriteAllText(Path.Combine(Hub.Cache, "server-control.json"), "{}");
+                Check(!Hub.CanExitWithoutService(), "local control record blocks shortcut");
+                bool untrustedStatusBlocked = false;
+                try { AppUpdateApi.Status(); }
+                catch (InvalidOperationException) { untrustedStatusBlocked = true; }
+                Check(untrustedStatusBlocked && !other.Poll(100000, SelectMode.SelectRead),
+                    "invalid local authority blocks the update status request before exit");
+                Check(!Hub.ShutdownService().Stopped && !other.Poll(100000, SelectMode.SelectRead),
+                    "unverified record never authorizes a probe or a shutdown");
+            }
             ShutdownFixture(folder, false);
             ShutdownFixture(folder, true);
         }
@@ -754,7 +797,7 @@ namespace AIHub.Desktop
                     Check(Hub.Identity(physical.ToUpperInvariant()) == Hub.Identity(alias.ToUpperInvariant()), "junction uses same mutex and browser profile identity");
                 }
                 string file = Path.Combine(folder, "config.json");
-                Check(Hub.ReadPort(file) == 8765, "default port without config");
+                Check(Hub.ReadPort(file) == 0, "unconfigured port defers to launcher");
                 File.WriteAllText(file, "{\"server\":{\"port\":8999}}", new UTF8Encoding(true));
                 Check(Hub.ReadPort(file) == 8999, "custom port and BOM");
                 foreach (string json in new[] { "{", "null", "{\"server\":null}", "{\"server\":{\"port\":true}}", "{\"server\":{\"port\":\"8765\"}}", "{\"server\":{\"port\":80}}", "{\"server\":{\"port\":65536}}" }) InvalidPort(file, json);
@@ -778,6 +821,9 @@ namespace AIHub.Desktop
                     { "service_instance_id", "fixture-instance" }, { "install_root", folder }
                 };
                 HealthResponse(new JavaScriptSerializer().Serialize(ownHealth), true);
+                ownHealth["service_instance_id"] = "replacement";
+                HealthResponse(new JavaScriptSerializer().Serialize(ownHealth), false);
+                ownHealth["service_instance_id"] = "fixture-instance";
                 ownHealth["install_root"] = Path.Combine(folder, "another-installation");
                 HealthResponse(new JavaScriptSerializer().Serialize(ownHealth), false);
                 HealthResponse("{\"app\":\"ai-hub\"}", false);

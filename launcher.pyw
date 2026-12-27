@@ -3,6 +3,7 @@ import argparse
 import ctypes
 from ctypes import wintypes
 import json
+import http.client
 import os
 import re
 from pathlib import Path
@@ -10,32 +11,61 @@ import socket
 import subprocess
 import sys
 import time
-import urllib.request
 import webbrowser
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 
 
+def _same_root(value):
+    return (isinstance(value, str) and os.path.isabs(value)
+            and os.path.normcase(os.path.realpath(value)) == os.path.normcase(str(ROOT.resolve())))
+
+
 def health(port):
+    # Without this installation's private record, even a perfect imitation
+    # of /api/health cannot authorize reuse. Never send the token on a probe.
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{port}/api/health", timeout=1) as response:
-            data = json.load(response)
-        matches = (isinstance(data, dict) and data.get("app") == "ai-hub"
-                   and data.get("control_protocol") == "ai-hub-local-control-v1"
-                   and isinstance(data.get("service_instance_id"), str) and bool(data["service_instance_id"].strip())
-                   and isinstance(data.get("install_root"), str) and bool(data["install_root"].strip())
-                   and os.path.normcase(os.path.realpath(data["install_root"])) == os.path.normcase(str(ROOT.resolve())))
-        return data if matches else None
-    except (OSError, ValueError):
-        return None
+        with (DATA / "desktop" / "server-control.json").open("rb") as stream:
+            control = json.loads(stream.read(65537))
+        protocol = "ai-hub-local-control-v1"
+        if not (isinstance(control, dict) and control.get("schema") == protocol
+                and type(control.get("port")) is int and control["port"] == port
+                and _same_root(control.get("install_root"))
+                and isinstance(control.get("instance_id"), str) and control["instance_id"].strip()
+                and isinstance(control.get("token"), str) and 32 <= len(control["token"]) <= 256):
+            return None
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+        try:
+            connection.request("GET", "/api/health")
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    return None
+                body = response.read(65537)
+                if len(body) > 65536:
+                    return None
+                data = json.loads(body)
+        finally:
+            connection.close()
+        if (isinstance(data, dict) and data.get("app") == "ai-hub"
+                and data.get("control_protocol") == protocol
+                and data.get("service_instance_id") == control["instance_id"]
+                and _same_root(data.get("install_root"))):
+            return data
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        pass
+    return None
 
 
 def port_busy(port):
     with socket.socket() as sock:
-        sock.settimeout(0.5)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
+        if os.name == "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+        return False
 
 
 def acquire_mutex(port):
@@ -66,7 +96,9 @@ def ensure_running(port, timeout=20, startup_state=None):
         if health(port):
             return {"status": "reused", "port": port}
         if port_busy(port):
-            raise RuntimeError(f"端口 {port} 已被其他服务或旧版曜核（AI Hub）占用。请关闭该服务后重试，或调整 data/config.json 中的端口。")
+            if startup_state is not None:
+                startup_state["port_conflict"] = port
+            raise RuntimeError(f"端口 {port} 已被占用或不可用。请修改本目录 data/config.json 中的 server.port 后重试，无需关闭其他程序。")
         DATA.mkdir(exist_ok=True)
         interpreter = Path(sys.executable)
         if interpreter.name.lower() == "pythonw.exe" and interpreter.with_name("python.exe").is_file():
@@ -107,6 +139,8 @@ def write_desktop_result(request_id, status, startup_state):
     alive = child is not None and child.poll() is None
     receipt = {"schema": "ai-hub-desktop-start-v1", "request_id": request_id,
                "install_root": str(ROOT.resolve()), "status": status, "child_alive": alive}
+    if status == "failed" and child is None and "port_conflict" in startup_state:
+        receipt["port_conflict"] = startup_state["port_conflict"]
     if alive:
         # Hold/read the handle of the child we actually launched. A later desktop
         # check compares creation time as well as PID, so PID reuse has no authority.
@@ -139,9 +173,9 @@ def main(argv=None):
     try:
         from aihub.app_update import startup_guard
         startup_guard(ROOT)
-        settings = json.loads((DATA / "config.json").read_text(encoding="utf-8-sig")) if (DATA / "config.json").is_file() else {}
-        port = args.port or settings.get("server", {}).get("port", 8765)
-        if not isinstance(port, int) or not 1024 <= port <= 65535:
+        from aihub import config
+        port = args.port if args.port is not None else config.startup_port()
+        if type(port) is not int or not 1024 <= port <= 65535:
             raise ValueError("端口必须是1024至65535之间的整数。")
         result = ensure_running(port, startup_state=startup_state)
         outcome = result["status"]

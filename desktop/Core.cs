@@ -24,6 +24,8 @@ namespace AIHub.Desktop
         internal static int Port;
         internal static bool StartupUnconfirmed;
         private static SafeWaitHandle startupChild;
+        private static string attachedInstance;
+        private static int conflictPort;
         internal const string ControlProtocol = "ai-hub-local-control-v1";
 
         internal sealed class ShutdownResult
@@ -89,45 +91,106 @@ namespace AIHub.Desktop
             return false;
         }
 
-        // A failed health request is not proof of a stopped server. Only an explicit
-        // refused loopback connection permits the desktop to report shutdown success.
+        // Only explicit connection refusal counts as absence on an HTTP probe.
+        // Redirects, timeouts and arbitrary HTTP errors prove nothing about ownership.
         internal static Dictionary<string, object> ReadControlHealth(out bool absent)
         {
             absent = false;
-            try { return ReadJson(LocalRequest("/api/health").GetResponse()); }
+            try
+            {
+                using (var response = (HttpWebResponse)LocalRequest("/api/health").GetResponse())
+                {
+                    if (response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("后台健康检查响应异常。");
+                    return ReadJson(response);
+                }
+            }
             catch (WebException e) { if (!ConnectionRefused(e)) throw; absent = true; return null; }
         }
 
-        internal static bool ControlMatches(Dictionary<string, object> control, Dictionary<string, object> health)
+        internal static bool LocalControlMatches(Dictionary<string, object> control)
         {
             try
             {
                 object port;
                 string token = TextValue(control, "token");
                 string instance = TextValue(control, "instance_id");
+                string root = TextValue(control, "install_root");
                 return TextValue(control, "schema") == ControlProtocol &&
-                    TextValue(health, "app") == "ai-hub" && TextValue(health, "control_protocol") == ControlProtocol &&
-                    !String.IsNullOrEmpty(instance) && instance == TextValue(health, "service_instance_id") &&
-                    !String.IsNullOrEmpty(token) && token.Length >= 32 && token.Length <= 256 &&
-                    control.TryGetValue("port", out port) && port is int && (int)port == Port &&
-                    String.Equals(NormalizeRoot(TextValue(control, "install_root")), Root, StringComparison.OrdinalIgnoreCase) &&
-                    String.Equals(NormalizeRoot(TextValue(health, "install_root")), Root, StringComparison.OrdinalIgnoreCase);
+                    !String.IsNullOrWhiteSpace(instance) && (attachedInstance == null || attachedInstance == instance) &&
+                    !String.IsNullOrWhiteSpace(token) && token.Length >= 32 && token.Length <= 256 &&
+                    control.TryGetValue("port", out port) && port is int && (int)port == Port && Port >= 1024 &&
+                    !String.IsNullOrWhiteSpace(root) && Path.IsPathRooted(root) &&
+                    String.Equals(NormalizeRoot(root), Root, StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
+        }
+
+        internal static bool ControlMatches(Dictionary<string, object> control, Dictionary<string, object> health)
+        {
+            try
+            {
+                string root = TextValue(health, "install_root");
+                return LocalControlMatches(control) &&
+                    TextValue(health, "app") == "ai-hub" && TextValue(health, "control_protocol") == ControlProtocol &&
+                    TextValue(control, "instance_id") == TextValue(health, "service_instance_id") &&
+                    !String.IsNullOrWhiteSpace(root) && Path.IsPathRooted(root) &&
+                    String.Equals(NormalizeRoot(root), Root, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        // A verified launcher conflict before any child was spawned has no
+        // service to close. Never turn an HTTP failure into this proof.
+        internal static bool CanExitWithoutService()
+        {
+            if (conflictPort == 0 || conflictPort != Port || attachedInstance != null || StartupStillPending())
+                return false;
+            try { File.GetAttributes(Path.Combine(Cache, "server-control.json")); }
+            catch (FileNotFoundException) { return true; }
+            catch (DirectoryNotFoundException) { return true; }
+            catch { }
+            return false;
         }
 
         internal static ShutdownResult ShutdownService()
         {
             try
             {
+                if (CanExitWithoutService()) return new ShutdownResult(true, "本次未启动后台。");
+                if (Port == 0) RefreshPort();
+                if (Port == 0)
+                    return new ShutdownResult(!StartupStillPending(), "后台端口尚未确认，请稍后再试。");
+                string path = Path.Combine(Cache, "server-control.json");
+                var control = File.Exists(path) ? new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                    File.ReadAllText(path, Encoding.UTF8)) : null;
+                if (!LocalControlMatches(control))
+                {
+                    // No valid local authority: never send a probe or a credential to
+                    // that address. A successful exclusive bind proves it is vacant.
+                    if (!StartupStillPending())
+                    {
+                        try
+                        {
+                            using (var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+                            {
+                                probe.ExclusiveAddressUse = true;
+                                probe.Bind(new IPEndPoint(IPAddress.Loopback, Port));
+                            }
+                            attachedInstance = null;
+                            return new ShutdownResult(true, "后台已停止。");
+                        }
+                        catch (SocketException) { }
+                    }
+                    return new ShutdownResult(false, "本目录后台身份无法确认，已保留托盘，请稍后重试。");
+                }
                 bool absent;
                 var health = ReadControlHealth(out absent);
                 if (absent)
-                    return StartupStillPending() ? new ShutdownResult(false, "后台启动结果尚未确认，请稍后再次选择退出。可在托盘菜单中重试打开工作台。") : new ShutdownResult(true, "后台已停止。");
-                string path = Path.Combine(Cache, "server-control.json");
-                if (!File.Exists(path))
-                    return new ShutdownResult(false, "当前后台未提供安全退出接口。请先结束旧版后台并重新打开新版曜核。");
-                var control = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8));
+                {
+                    if (StartupStillPending()) return new ShutdownResult(false, "后台启动结果尚未确认，请稍后再次选择退出。");
+                    attachedInstance = null;
+                    return new ShutdownResult(true, "后台已停止。");
+                }
                 if (!ControlMatches(control, health))
                     return new ShutdownResult(false, "后台身份或版本不匹配，暂未退出。请确认运行的是同一目录中的新版曜核。");
                 ClearStartupChild();
@@ -173,7 +236,7 @@ namespace AIHub.Desktop
                         if (status == 503 && TextValue(failure, "code") == "service_stopping") continue;
                         throw;
                     }
-                    if (absent) return new ShutdownResult(true, "后台已停止。");
+                    if (absent) { attachedInstance = null; return new ShutdownResult(true, "后台已停止。"); }
                     if (TextValue(health, "service_instance_id") != instance)
                         return new ShutdownResult(false, "端口上的后台实例已发生变化，已保留托盘，请重新确认后退出。");
                 }
@@ -181,7 +244,12 @@ namespace AIHub.Desktop
             }
             catch (Exception e)
             {
-                Log("service_shutdown_error " + e.GetType().Name);
+                var web = e as WebException;
+                var response = web == null ? null : web.Response as HttpWebResponse;
+                Log("service_shutdown_error " + e.GetType().Name +
+                    (web == null ? "" : " status=" + web.Status) +
+                    (response == null ? "" : " http=" + (int)response.StatusCode));
+                if (response != null) response.Dispose();
                 return new ShutdownResult(false, "暂时无法确认后台已停止，已保留托盘。请稍后再次退出。");
             }
         }
@@ -368,19 +436,28 @@ namespace AIHub.Desktop
 
         internal static int ReadPort(string path)
         {
-            if (!File.Exists(path)) return 8765;
+            if (!File.Exists(path)) return 0;
             Dictionary<string, object> config;
             try { config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8)); }
             catch { throw new InvalidDataException("data/config.json 格式有误，请修复配置后再打开曜核。"); }
             if (config == null) throw new InvalidDataException("data/config.json 必须是配置对象。");
             object server, port;
-            if (!config.TryGetValue("server", out server)) return 8765;
+            if (!config.TryGetValue("server", out server)) return 0;
             var settings = server as Dictionary<string, object>;
             if (settings == null) throw new InvalidDataException("server 配置必须是对象。");
-            if (!settings.TryGetValue("port", out port)) return 8765;
+            if (!settings.TryGetValue("port", out port)) return 0;
             if (!(port is int) || (int)port < 1024 || (int)port > 65535)
                 throw new InvalidDataException("曜核 端口必须是 1024 至 65535 之间的整数。");
             return (int)port;
+        }
+
+        internal static void RefreshPort()
+        {
+            int port = ReadPort(Path.Combine(Root, "data", "config.json"));
+            if (attachedInstance != null && port != Port)
+                throw new InvalidOperationException("端口设置已变化，请先退出本次工作台。");
+            Port = port;
+            Url = port == 0 ? null : "http://127.0.0.1:" + port + "/";
         }
 
         internal static bool IsLocalPage(string address, string origin)
@@ -430,26 +507,25 @@ namespace AIHub.Desktop
             return result.Append('\\', slashes * 2).Append('"').ToString();
         }
 
-        internal static bool Healthy(int port)
+        internal static bool Healthy(int port, bool attach = false)
         {
+            if (port == 0 || port != Port) return false;
             try
             {
-                var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/api/health");
-                request.Proxy = null;
-                request.AllowAutoRedirect = false;
-                request.Timeout = 1200;
-                request.ReadWriteTimeout = 1200;
-                using (var response = request.GetResponse())
-                using (var reader = new StreamReader(response.GetResponseStream()))
+                string path = Path.Combine(Cache, "server-control.json");
+                if (!File.Exists(path)) return false;
+                var control = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8));
+                if (!LocalControlMatches(control)) return false;
+                var request = LocalRequest("/api/health");
+                request.Timeout = request.ReadWriteTimeout = 1200;
+                using (var response = (HttpWebResponse)request.GetResponse())
                 {
-                    var health = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
-                    return TextValue(health, "app") == "ai-hub" &&
-                        TextValue(health, "control_protocol") == ControlProtocol &&
-                        !String.IsNullOrWhiteSpace(TextValue(health, "service_instance_id")) &&
-                        !String.IsNullOrWhiteSpace(TextValue(health, "install_root")) &&
-                        String.Equals(NormalizeRoot(TextValue(health, "install_root")), Root, StringComparison.OrdinalIgnoreCase);
+                    if (response.StatusCode != HttpStatusCode.OK || !ControlMatches(control, ReadJson(response))) return false;
                 }
+                if (attach) attachedInstance = TextValue(control, "instance_id");
+                return true;
             }
+            catch (WebException error) { if (error.Response != null) error.Response.Dispose(); return false; }
             catch { return false; }
         }
 
@@ -755,6 +831,10 @@ namespace AIHub.Desktop
                 if (TextValue(record, "schema") != "ai-hub-desktop-start-v1" || TextValue(record, "request_id") != requestId ||
                     !String.Equals(NormalizeRoot(TextValue(record, "install_root")), Root, StringComparison.OrdinalIgnoreCase) ||
                     !record.TryGetValue("child_alive", out alive) || !(alive is bool)) return false;
+                object conflict;
+                conflictPort = !(bool)alive && TextValue(record, "status") == "failed" &&
+                    record.TryGetValue("port_conflict", out conflict) && conflict is int && (int)conflict == Port &&
+                    !record.ContainsKey("child_pid") && !record.ContainsKey("child_start_filetime") ? Port : 0;
                 if (!(bool)alive) ClearStartupChild();
                 else if (StartupUnconfirmed) CaptureStartupChild(record);
                 File.Delete(file);
@@ -811,13 +891,15 @@ namespace AIHub.Desktop
 
         internal static string EnsureService()
         {
-            if (Healthy(Port)) { ClearStartupChild(); return "reused"; }
-            if (StartupStillPending() && startupChild != null)
+            conflictPort = 0;
+            RefreshPort();
+            if (Healthy(Port, true)) { ClearStartupChild(); return "reused"; }
+            if (StartupStillPending())
                 throw new InvalidOperationException("本次后台进程仍在启动，请稍后重试。可从托盘菜单再次尝试退出。");
             string python = FindPython();
             string requestId = Guid.NewGuid().ToString("N");
             var start = new ProcessStartInfo(python,
-                "-B " + Quote(Path.Combine(Root, "launcher.pyw")) + " --no-browser --no-dialog --port " + Port + " --desktop-result-id " + requestId);
+                "-B " + Quote(Path.Combine(Root, "launcher.pyw")) + " --no-browser --no-dialog --desktop-result-id " + requestId);
             start.UseShellExecute = false;
             start.CreateNoWindow = true;
             start.WindowStyle = ProcessWindowStyle.Hidden;
@@ -835,14 +917,18 @@ namespace AIHub.Desktop
                     var error = process.StandardError.ReadToEndAsync();
                     if (!process.WaitForExit(30000))
                         throw new TimeoutException("后台启动超时，请查看 data/launcher.log 和 data/server.log。稍后重新打开会复用已启动服务。");
-                    if (process.ExitCode != 0 || !Healthy(Port))
-                        throw new InvalidOperationException("后台服务未能启动。端口可能已被占用，详细原因请查看 data/launcher.log 和 data/server.log。");
+                    RefreshPort();
+                    ReadStartupReceipt(requestId);
+                    if (process.ExitCode != 0 && CanExitWithoutService())
+                        throw new InvalidOperationException("端口 " + Port + " 已被占用或不可用。请修改本目录 data/config.json 中的 server.port 后重试，无需关闭其他程序。");
+                    if (process.ExitCode != 0 || !Healthy(Port, true))
+                        throw new InvalidOperationException("未能启动或确认本目录的曜核后台，请查看 data/launcher.log 和 data/server.log。");
                     string text = output.GetAwaiter().GetResult();
                     error.GetAwaiter().GetResult();
                     ClearStartupChild();
                     return text.Contains("\"started\"") ? "started" : "reused";
                 }
-                finally { ReadStartupReceipt(requestId); }
+                finally { if (StartupUnconfirmed) ReadStartupReceipt(requestId); }
             }
         }
 

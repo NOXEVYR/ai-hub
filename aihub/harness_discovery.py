@@ -24,6 +24,9 @@ def _tool(identifier, name, commands, executables=None, folders=None, mode='mcp_
 
 CATALOG = (
     _tool('codex', 'Codex', ('codex',)),
+    _tool('antigravity', 'Antigravity 桌面版', ('antigravity',), executables=('Antigravity.exe',),
+          folders=('Antigravity','Google Antigravity'), mode='manual'),
+    _tool('antigravity-cli', 'Antigravity CLI', ('agy',), folders=('agy',), mode='manual'),
     _tool('zcode', 'ZCode', ('zcode',)),
     _tool('dsh', 'DeepSeek Harness', ('dsh',), folders=('DeepSeek_Harness_Launcher', 'DSH')),
     _tool('workbuddy', 'WorkBuddy', ('workbuddy',)),
@@ -38,6 +41,7 @@ CATALOG = (
 )
 _BY_ID = {item['id']: item for item in CATALOG}
 _BY_EXE = {name.casefold(): item for item in CATALOG for name in item['executables']}
+_GEMINI_DESKTOP = _tool('gemini-desktop', 'Gemini 桌面版', (), executables=('Gemini.exe',), mode='manual')
 _PATH_EXTENSIONS = ('.exe', '.cmd', '.ps1', '.bat', '') if os.name == 'nt' else ('',)
 _SAFE_ENV = {'programfiles', 'programfiles(x86)', 'localappdata', 'appdata', 'userprofile'}
 
@@ -101,6 +105,26 @@ def _canonical_file(value, drives, skipped=None):
 
 def _candidate(tool, path, source, pid=None):
     return {'tool': tool['id'], 'path': os.fspath(path), 'source': source, 'pid': pid}
+
+
+def _entry_tool(tool, path):
+    # Windows ships a desktop Gemini.exe alongside npm's lower-case command shims.
+    # A desktop process must not be treated as a running Gemini CLI or as a stdio client.
+    p = Path(path)
+    if tool['id']=='gemini' and p.name.casefold()=='gemini.exe':
+        parent = p.parent.name.casefold()
+        if parent=='gemini' or (p.parent.parent.name.casefold()=='gemini'
+                                and re.fullmatch(r'app-\d+(?:\.\d+){1,4}',parent)):
+            return _GEMINI_DESKTOP
+    return tool
+
+
+def conventional_cli_paths(home):
+    """Fixed local launchers only. Consumers must validate the drive and all ancestors."""
+    local = _local_path(os.environ.get('LOCALAPPDATA')) or str(home / 'AppData/Local')
+    roaming = _local_path(os.environ.get('APPDATA')) or str(home / 'AppData/Roaming')
+    return {'antigravity-cli':Path(local)/'agy/bin/agy.exe',
+            'codex':Path(roaming)/'npm/codex.cmd', 'gemini':Path(roaming)/'npm/gemini.cmd'}
 
 
 def _process_candidates(deadline):
@@ -300,7 +324,8 @@ def _file_candidates(cfg, max_path_dirs):
         for extension in _PATH_EXTENSIONS:
             for tool in CATALOG:
                 candidates.extend(_candidate(tool, Path(directory) / (command + extension), 'path') for command in tool['commands'])
-    common = []
+    common = [_candidate(_BY_ID[key], path, 'common_location')
+              for key,path in conventional_cli_paths(home).items()] if os.name == 'nt' else []
     for directory in user_bins:
         for extension in _PATH_EXTENSIONS:
             for tool in CATALOG:
@@ -365,7 +390,7 @@ def discover(cfg, *, max_checks=1024, max_path_dirs=64):
         canonical_key = os.path.normcase(canonical)
         item = grouped.get(canonical_key)
         if item is None:
-            tool = _BY_ID[candidate['tool']]
+            tool = _entry_tool(_BY_ID[candidate['tool']],canonical)
             item = {'id': tool['id'], 'suggested_id': tool['id'], 'name': tool['name'],
                     'executable': canonical, 'builtin': tool['id'] in BUILTIN_IDS,
                     'registered': False, 'evidence': 'file_metadata_only', 'scan_scope': source,

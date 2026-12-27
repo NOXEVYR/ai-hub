@@ -256,12 +256,54 @@
   let polling = null;
   let jobRequest = 0;
   let lastJobResponse = 0;
+  let currentUpdateJob = null;
+  let cancelPendingJobId = null;
+  let confirmedCancelJobId = null;
+  function renderUpdateCancellation() {
+    const button = $('#jobbar-cancel');
+    if (!button) return;
+    const job = currentUpdateJob;
+    const available = job?.status === 'running' && job.cancellable === true && typeof job.job_id === 'string' && !!job.job_id;
+    const waiting = available && (job.cancel_requested || cancelPendingJobId === job.job_id || confirmedCancelJobId === job.job_id);
+    button.hidden = !available;
+    button.disabled = !available || !!waiting;
+    button.textContent = waiting ? '正在安全停止…' : '取消检查';
+    button.title = waiting ? '等待当前请求结束并完成安全收尾；任务结束前仍保持后台运行。' : '停止后续模型检查，保留已经完成的检查结果。';
+    button.onclick = available ? () => cancelUpdateCheck(job.job_id) : null;
+  }
+  async function cancelUpdateCheck(jobId) {
+    if (currentUpdateJob?.job_id !== jobId || currentUpdateJob.status !== 'running' || currentUpdateJob.cancellable !== true ||
+        currentUpdateJob.cancel_requested || cancelPendingJobId === jobId || confirmedCancelJobId === jobId) return;
+    cancelPendingJobId = jobId;
+    renderUpdateCancellation();
+    try {
+      const result = await api('/api/models/check-updates/cancel', {body: {job_id: jobId}});
+      if (currentUpdateJob?.job_id === jobId && currentUpdateJob.status === 'running') {
+        if (result.job_id === jobId && result.cancel_requested === true) confirmedCancelJobId = jobId;
+        else if (result.job_id !== jobId || result.status === 'running') toast('取消状态未确认，请查看任务状态。', 'err');
+      }
+    } catch (error) {
+      if (currentUpdateJob?.job_id === jobId && currentUpdateJob.status === 'running') toast(error.message, 'err');
+    } finally {
+      if (cancelPendingJobId === jobId) cancelPendingJobId = null;
+      renderUpdateCancellation();
+      pollJobs();
+    }
+  }
+  function jobStateLabel(job) {
+    if (job.name !== 'check-updates') return job.status;
+    if (job.status === 'stopped' && job.stop_reason === 'network_failures') return '已触发连续请求失败保护';
+    return ({running: '检查中', done: '已完成', cancelled: '已取消', timed_out: '已达检查总时限', stopped: '已安全停止', error: '检查出错'})[job.status] || job.status;
+  }
   function pollJobs() {
     const request = ++jobRequest;
     api("/api/jobs").then(({ jobs }) => {
       if (request <= lastJobResponse) return;
       lastJobResponse = request;
       const running = jobs.filter(j => j.status === "running");
+      currentUpdateJob = running.find(j => j.name === 'check-updates') || null;
+      if (currentUpdateJob?.job_id !== confirmedCancelJobId) confirmedCancelJobId = null;
+      renderUpdateCancellation();
       const bar = $("#jobbar");
       if (running.length) {
         bar.classList.remove("hidden");
@@ -271,28 +313,30 @@
       }
       const last = jobs[0];
       $("#sidebar-status").innerHTML =
-        `<div>状态 <b>${running.length ? "扫描中" : "空闲"}</b></div>` +
-        (last ? `<div>${esc(last.name)} · ${last.status}</div>` : "");
+        `<div>状态 <b>${running.length ? currentUpdateJob ? "检查中" : "扫描中" : "空闲"}</b></div>` +
+        (last ? `<div>${esc(last.name)} · ${esc(jobStateLabel(last))}</div>` : "") +
+        (last?.name === 'check-updates' && last.status !== 'running' && last.progress ? `<div>${esc(last.progress)}</div>` : '');
     }).catch(() => { if (request > lastJobResponse) { lastJobResponse = request; $("#sidebar-status").textContent="本地服务暂时未连接"; } });
   }
   setInterval(pollJobs, 2500);
 
   // ---------- 路由 ----------
-  const titles = { overview: "工作总览", models: "模型管理", workflows: "工作流", updates: "模型更新", analysis: "使用分析",
+  const titles = { continuity:'工作接续', overview: "工作总览", models: "模型管理", governance: "模型治理诊断", workflows: "工作流", updates: "模型更新", analysis: "使用分析",
     assets:"素材管理", images: "图片生成记录", llm: "语言与语音", files: "文件空间", lifecycle: "文件台账与生命周期", traces:"会话与文件追溯", reports: "项目与报告", projects:"跨工具项目", capabilities:"能力中心", workspace:"工作区设置", collaboration:"协作与记忆", settings: "软件设置", organizer: "安全区整理" };
-  const parentPage=page=>({images:'assets',llm:'models',analysis:'models',updates:'models'}[page]||page);
-  const modelTabs=page=>`<nav class="resource-tabs" aria-label="模型管理视图">${[['models','全部模型'],['llm','语言与语音'],['analysis','使用分析'],['updates','版本更新']].map(([key,label])=>`<a href="#/${key}" ${key===page?'aria-current="page"':''}>${label}</a>`).join('')}</nav>`;
+  const parentPage=page=>({images:'assets',llm:'models',analysis:'models',updates:'models',governance:'models'}[page]||page);
+  const modelTabs=page=>`<nav class="resource-tabs" aria-label="模型管理视图">${[['models','全部模型'],['llm','语言与语音'],['analysis','使用分析'],['updates','版本更新'],['governance','治理诊断']].map(([key,label])=>`<a href="#/${key}" ${key===page?'aria-current="page"':''}>${label}</a>`).join('')}</nav>`;
   function parseHash(hash = location.hash) {
     const h = hash.slice(2) || "overview";
     const [page, qs] = h.split("?");
     return { page: page || "overview", params: new URLSearchParams(qs || "") };
   }
-  let activePage = '', routeRequest = 0;
+  let activePage = '', routeRequest = 0, workQuery;
   const scrollSelectors = ['.table-wrap', '.report-list', '.report-reader', '.wc-text', '.wc-list', '.cp-selection pre', '#fs-results .panel'];
   function capturePage() {
     const host = $('#page'), view = host.firstElementChild, drawer = $('#drawer');
     const value = id => $('#' + id, host)?.value || '';
     let state = {};
+    if (activePage === 'continuity') state = AIHubContinuity.capture(view);
     if (activePage === 'models') state = { ...modelState };
     if (activePage === 'images') state = { ...imgState };
     if (activePage === 'assets') state = AIHubMedia.capture();
@@ -300,9 +344,9 @@
     if (activePage === 'workflows') state = { state: value('wf-state'), query: value('wf-query') };
     if (activePage === 'reports') state = AIHubWorkcenter.capture(view);
     if (activePage === 'capabilities') state = AIHubCapabilityLibrary.capture(view, AIHubCapabilities);
+    if (activePage === 'lifecycle') state = AIHubFileLifecycle.capture(view);
     if (activePage === 'files') state = { path: fileState.path, query: value('fs-q') };
     if (activePage === 'organizer') state = AIHubOrganizer.capture(view);
-    if (activePage === 'lifecycle') state = AIHubFileLifecycle.capture(view);
     if (activePage === 'projects') state = view?.dataset.wcView==='registry' ? {legacy:AIHubRegistry.capture(view.querySelector('#wc-project-content'))} : AIHubWorkcenter.captureProjects(view);
     if (activePage === 'workspace') state = AIHubWorkspace.capture(view);
     if (activePage === 'collaboration') state = AIHubCollaboration.capture(view);
@@ -321,12 +365,18 @@
   async function renderRoute(hash, snapshot) {
     const request = ++routeRequest;
     const { page, params } = parseHash(hash);
+    if(page==='continuity' && workQuery!==undefined)params.set('q',workQuery);
+    workQuery=undefined;
     activePage = page;
     closeDrawer(); closeLightbox(); closeModal();
     document.body.classList.remove('nav-open');
     $('#menu-toggle').setAttribute('aria-expanded','false');
     $$('#nav a').forEach(a => { const active=a.dataset.page===parentPage(page);a.classList.toggle('active',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current'); });
     $('#page-title').textContent=titles[page]||page;
+    const searchWork=['continuity','projects','reports','traces','collaboration','capabilities'].includes(page);
+    $('#global-search').placeholder=searchWork?'搜索工作记录…':'搜索模型、架构…';
+    $('#global-search').setAttribute('aria-label',searchWork?'检索工作记录':'全局搜索模型');
+    $('#global-search').dataset.mode=searchWork?'work':'models';
     const container=document.createElement('div');container.className='page-view';
     $('#page').replaceChildren(container);$('#page').scrollTop=0;
     if (snapshot) $('#global-search').value = snapshot.search;
@@ -334,6 +384,12 @@
       const workspace=await api('/api/workspace/status');
       if(request!==routeRequest || !container.isConnected)return;
       activeWorkspaceRoot=workspace.root || '';
+      if(params.get('workspace') && ['traces','reports','collaboration','capabilities'].includes(page)
+          && params.get('workspace')!==activeWorkspaceRoot) {
+        container.innerHTML='<div class="page-error"><h3>工作区已变更，请重新检索。</h3><button class="btn">打开当前工作区</button></div>';
+        container.querySelector('button').onclick=()=>nav('continuity');
+        return;
+      }
     }catch(error){if(request===routeRequest && container.isConnected)failPage(container,error);return;}
     await (pages[page] || pages.overview)(container, params, snapshot?.state);
     if (request !== routeRequest || !container.isConnected) return;
@@ -393,8 +449,11 @@
   }
 
   const pages = {};
+  pages.governance = AIHubModelGovernance.createPage({api,heading,fmtSize});
   pages.assets = AIHubMedia.createPage({api,heading,icon,fmtSize,fmtDate,thumbURL,pager,empty,openMedia,requestDelete:requestImageDeletion});
   pages.organizer = AIHubOrganizer.createPage({api, icon, heading, toast, pollJobs, openModal, closeModal, refresh: route});
+  pages.continuity = AIHubContinuity.createPage({api,nav,toast,icon,copyPath,root:()=>activeWorkspaceRoot,
+    reflect:q=>{$('#global-search').value=q;}});
   pages.traces = AIHubTraceHistory.createPage({api,nav});
   pages.lifecycle = AIHubFileLifecycle.createPage({api,heading});
   const registryEnv={api,heading,toast,openModal,closeModal,refresh:route,nav,copyPath};
@@ -424,7 +483,7 @@
     <section class="panel lc-maintenance"><div class="panel-head"><div><span class="lc-section-kicker">WORKSPACE CARE</span><h3>资产维护</h3></div><span class="health-score">${mg.check.status==='passed'?'最近检查通过':'尚无检查记录'}</span></div><div class="body">
     ${action('workflow',mg.workflow_pending?`${mg.workflow_pending} 份工作流待核对`:'工作流路径记录',`${mg.workflow_reviewed} 份路径修正版 · 尚未执行生成验收`,'workflows','state=needs_review')}
     ${action('refresh',ov.pending_updates?`${ov.pending_updates} 个模型有版本变化`:'模型版本检查',ov.pending_updates?'核对来源与版本差异':`${ov.state_counts.unchecked||0} 个模型尚未检查更新`,'updates','','green')}
-    ${action('copy',`${mg.duplicate_groups} 组重复候选`,`${fmtSize(mg.duplicate_candidate_bytes)} 候选额外占用 · 未完整哈希确认`,'reports','path='+encodeURIComponent(mg.verification_report))}
+    ${action('copy',`${mg.duplicate_groups} 组重复候选`,`${fmtSize(mg.duplicate_candidate_bytes)} 重复路径长度 · 非可释放空间 · 未完整哈希确认`,'governance','')}
     </div></section>
     <section class="panel lc-storage"><div class="panel-head"><div><span class="lc-section-kicker">STORAGE</span><h3>存储分布</h3></div><a class="link" href="#/files" aria-label="查看文件空间">${icon('arrow',16)}</a></div><div class="body"><div class="storage-summary"><b>${fmtSize(ov.unique_size)}</b><span>扫描范围 · 文件去重后</span></div><div class="segment-bar" aria-label="目录逻辑体积分布">${parts.map((p,i)=>`<span style="width:${100*p.size/total}%;background:${palette[i%palette.length]}" title="${esc(p.name)} ${fmtSize(p.size)}"></span>`).join('')}</div><div class="storage-list">${parts.slice(0,8).map((p,i)=>`<div class="storage-item"><span class="dot" style="background:${palette[i%palette.length]}"></span><button data-nav="files" data-query="path=${encodeURIComponent(p.path)}" title="${esc(p.path)}">${esc(labels[p.name]||p.name.replace(/^\d+_/,''))}</button><b>${fmtSize(p.size)}</b></div>`).join('')}</div><p class="footnote">分区为逻辑体积，硬链接可能重复计入；实际占用参考上方去重值。</p></div></section>
     </div></div>
@@ -704,7 +763,7 @@
         <div class="grid-cards">
           <div class="card"><div class="k">有新版本</div><div class="v upd-avail">${(s.available || 0) + (s.maybe || 0)}</div><div class="s">可考虑升级（黄色待确认）</div></div>
           <div class="card"><div class="k">已是最新</div><div class="v" style="color:var(--green)">${s.ok || 0}</div><div class="s">远端无更新</div></div>
-          <div class="card"><div class="k">未检查</div><div class="v">${(s.unchecked || 0) + (s.unknown || 0) + (s.error || 0)}</div><div class="s">点击“检查模型版本”</div></div>
+          <div class="card"><div class="k">待核查</div><div class="v">${(s.unchecked || 0) + (s.unknown || 0) + (s.error || 0)}</div><div class="s">未检查 ${s.unchecked || 0} · 信息不足 ${s.unknown || 0} · 检查错误 ${s.error || 0}</div></div>
           <div class="card"><div class="k">上次检查</div><div class="v" style="font-size:14px">${esc(ov.update_check_at || "暂无记录")}</div><div class="s">限流间隔见设置</div></div>
         </div>
         <div class="panel" style="overflow-x:auto"><h3>⬆️ 待更新列表</h3><div class="body" style="padding:0">
@@ -1011,12 +1070,29 @@
     catch (e) { toast(e.message, "err"); }
   };
   $("#global-search").addEventListener("keydown", e => {
-    if (e.key === "Enter") { nav("models", {q:e.target.value.trim(),scope:"",kind:"",view:"all"}); }
+    if (e.key === "Enter" && !e.isComposing) {
+      if(e.target.dataset.mode==='work'||e.shiftKey) {
+        const term=e.target.value.trim().slice(0,300), view=$('#page').firstElementChild;
+        if(activePage==='continuity' && view?._focusSearch)view._focusSearch(term);
+        else {workQuery=term;nav('continuity',null,{force:true});workQuery=undefined;}
+      }
+      else nav("models", {q:e.target.value.trim(),scope:"",kind:"",view:"all"});
+    }
   });
 
   $$('[data-icon]').forEach(el=>el.innerHTML=icon(el.dataset.icon));
   $('#menu-toggle').onclick=()=>{const open=document.body.classList.toggle('nav-open');$('#menu-toggle').setAttribute('aria-expanded',String(open));};
-  document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();$('#global-search').focus();$('#global-search').select();}});
+  document.addEventListener('keydown',e=>{
+    if(!(e.ctrlKey||e.metaKey)||e.key.toLowerCase()!=='k'||e.isComposing)return;
+    if(!$('#modal-mask').classList.contains('hidden')||!$('#drawer').classList.contains('hidden'))return;
+    e.preventDefault();
+    if(e.shiftKey&&activePage!=='continuity'){nav('continuity',{focus:'1'});return;}
+    if(activePage==='continuity'&&$('#page').firstElementChild?._focusSearch) {
+      $('#page').firstElementChild._focusSearch();return;
+    }
+    const input=activePage==='continuity'&&$('#cx-query')||$('#global-search');
+    input.focus();input.select();
+  });
   function bindBrandMotion(doc) {
     const sync = () => doc.documentElement.classList.toggle('lc-motion-paused', doc.hidden);
     doc.addEventListener('visibilitychange', sync);
