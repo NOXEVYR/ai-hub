@@ -1,13 +1,13 @@
 {
   "app": "ai-hub",
   "channel": "candidate",
-  "version": "2.13.11",
-  "commit": "ced1489f70429f102b105efa6ef4b20438190039",
+  "version": "2.14.0",
+  "commit": "9940e58b93adb7c62d64cea6e6578e7a44bd8e6c",
   "package": {
-    "bytes": 1865892,
-    "sha256": "0885269de4a5b64371133016bfce9ef861d6069c26ee4c0bc3670a0b649efeca"
+    "bytes": 2042847,
+    "sha256": "81a795e518f6139f685b432213a5315f2c1b3046061d9b6da43cbec49f131d52"
   },
-  "notes": "2.13.11 修复能力派单持久去重与原号恢复、资源租约恢复、返回草稿与冷启动连接；完整新工作区/报告/记忆/素材链路、最终ZIP升级和失败回滚已验证。接入端须主动提交报告，记忆审批后共享。",
+  "notes": "新增工作接续、文件反查、交接单和模型只读诊断。首次启动自动分配空闲端口，保留已有端口设置。桌面核验后台身份，遇到端口冲突可安全退出。",
   "min_updater_version": "2.13.5",
   "schema": "ai-hub-update-v1"
 }
